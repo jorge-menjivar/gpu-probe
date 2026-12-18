@@ -55,16 +55,28 @@ fn detected_gpus_satisfy_invariants() {
 }
 
 #[test]
-fn process_memory_distinguishes_none_from_unknown() {
+fn process_gpu_memory_distinguishes_none_from_unknown() {
     // This test process opens no GPU, so wherever the system can say, the
     // answer is 0; where it can't, it must be `None`. Nothing else is right.
-    let memory = gpu_probe::process_memory(std::process::id());
+    let memory = gpu_probe::process_gpu_memory(std::process::id());
     for gpu in &memory.gpus {
         assert!(!gpu.name.is_empty(), "every GPU must have a name");
         assert!(matches!(gpu.used_bytes, Some(0) | None), "{gpu:?}");
     }
     if memory.gpus.is_empty() {
         assert_eq!(memory.total_bytes(), None, "no visible GPU is not 0");
+    }
+}
+
+#[test]
+fn process_ram_answers_without_a_gpu() {
+    let own = gpu_probe::process_ram(std::process::id());
+    if cfg!(target_os = "linux") {
+        assert!(own.is_some_and(|bytes| bytes > 0), "{own:?}");
+        // Above the kernel's highest possible process ID.
+        assert_eq!(gpu_probe::process_ram(u32::MAX), Some(0), "not running");
+    } else {
+        assert_eq!(own, None, "unknown must not read as 0");
     }
 }
 

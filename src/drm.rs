@@ -290,8 +290,8 @@ fn card_nodes(device: &std::path::Path) -> Option<Vec<String>> {
 /// false), and then as unknown: leaving it out would let the other cards' total
 /// pass for the whole machine's.
 #[cfg(target_os = "linux")]
-pub(crate) fn process_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuProcessMemory> {
-    use crate::{GpuProcessMemory, Vendor};
+pub(crate) fn process_gpu_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuMemoryUse> {
+    use crate::{GpuMemoryUse, Vendor};
 
     let mut gpus = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
@@ -318,7 +318,7 @@ pub(crate) fn process_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuPro
 
         let Some(vendor) = sysfs_vendor(&vendor_id) else {
             if !nvml_answered && vendor_id.trim().eq_ignore_ascii_case("0x10de") {
-                gpus.push(GpuProcessMemory {
+                gpus.push(GpuMemoryUse {
                     name: card_name(Vendor::Nvidia, &card, None),
                     vendor: Vendor::Nvidia,
                     pci_bus_id,
@@ -348,7 +348,7 @@ pub(crate) fn process_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuPro
                 crate::fdinfo::resident(&fdinfos, pools)
             });
         let node = compute_node(vendor, &device, &mut compute);
-        gpus.push(GpuProcessMemory {
+        gpus.push(GpuMemoryUse {
             name: card_name(vendor, &card, node.as_ref()),
             vendor,
             pci_bus_id,
@@ -359,7 +359,7 @@ pub(crate) fn process_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuPro
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn process_memory(_pid: u32, _nvml_answered: bool) -> Vec<crate::GpuProcessMemory> {
+pub(crate) fn process_gpu_memory(_pid: u32, _nvml_answered: bool) -> Vec<crate::GpuMemoryUse> {
     Vec::new()
 }
 

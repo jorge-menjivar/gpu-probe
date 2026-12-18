@@ -8,9 +8,7 @@
 //! `default-features = false` to drop the `nvml-wrapper` dependency entirely.
 
 #[cfg(feature = "nvidia")]
-use crate::{
-    ArchTarget, ComputeCapability, CudaHost, CudaVersion, GpuInfo, GpuProcessMemory, Vendor,
-};
+use crate::{ArchTarget, ComputeCapability, CudaHost, CudaVersion, GpuInfo, GpuMemoryUse, Vendor};
 #[cfg(feature = "nvidia")]
 use nvml_wrapper::{
     Nvml, enums::device::UsedGpuMemory, error::NvmlError, struct_wrappers::device::ProcessInfo,
@@ -190,7 +188,7 @@ fn sysfs_bus_id(nvml: &str) -> Option<String> {
 /// Memory process `pid` holds on each NVIDIA GPU. Empty when NVML itself is
 /// unavailable; a GPU NVML lists but can't read is present, as unknown.
 #[cfg(feature = "nvidia")]
-pub(crate) fn process_memory(pid: u32) -> Vec<GpuProcessMemory> {
+pub(crate) fn process_gpu_memory(pid: u32) -> Vec<GpuMemoryUse> {
     let Some(nvml) = nvml() else {
         return Vec::new();
     };
@@ -200,7 +198,7 @@ pub(crate) fn process_memory(pid: u32) -> Vec<GpuProcessMemory> {
     (0..count)
         .map(|index| {
             let device = nvml.device_by_index(index).ok();
-            GpuProcessMemory {
+            GpuMemoryUse {
                 name: device
                     .as_ref()
                     .and_then(|device| device.name().ok())
@@ -218,7 +216,7 @@ pub(crate) fn process_memory(pid: u32) -> Vec<GpuProcessMemory> {
 }
 
 #[cfg(not(feature = "nvidia"))]
-pub(crate) fn process_memory(_pid: u32) -> Vec<crate::GpuProcessMemory> {
+pub(crate) fn process_gpu_memory(_pid: u32) -> Vec<crate::GpuMemoryUse> {
     Vec::new()
 }
 

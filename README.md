@@ -72,13 +72,13 @@ let emptiest = gpu_probe::detect()
 
 Or run the bundled example: `cargo run --example detect`.
 
-### Memory used by one process
+### GPU memory used by one process
 
-`process_memory(pid)` reads how much GPU memory a process is using right now, on
+`process_gpu_memory(pid)` reads how much GPU memory a process is using right now, on
 each GPU:
 
 ```rust
-let memory = gpu_probe::process_memory(pid);
+let memory = gpu_probe::process_gpu_memory(pid);
 
 match memory.total_bytes() {
     Some(0) => println!("not using the GPU"),
@@ -107,7 +107,34 @@ call every few seconds. Child processes are not included. The AMD and Intel
 paths follow the kernel's documented format but have not been run on real
 hardware yet.
 
-Try it on running processes: `cargo run --example process -- <pid>...`
+### RAM used by one process
+
+`process_ram(pid)` reads the same process's ordinary memory, without its GPU
+memory. It needs no GPU, and returns `None` where the system can't say. Only
+Linux answers so far.
+
+The two calls are separate so you can ask for just one, but each is half of the
+picture:
+
+| You want | Call | On its own it misses |
+|:---------|:-----|:---------------------|
+| GPU memory | `process_gpu_memory(pid)` | everything in RAM; a model running on the CPU shows 0 |
+| RAM | `process_ram(pid)` | everything on the GPU, including integrated GPUs that borrow system RAM |
+| Everything the process uses | both, added | |
+
+```rust
+let gpu = gpu_probe::process_gpu_memory(pid).total_bytes();
+let ram = gpu_probe::process_ram(pid);
+
+// Unknown if either half is unknown.
+let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
+```
+
+The sum is close rather than exact: the two are read moments apart, RAM a
+program lends to the GPU without copying can be in both, and a model file that
+is mapped rather than read in is in neither.
+
+Try both on running processes: `cargo run --example process -- <pid>...`
 
 ### Architecture targets
 

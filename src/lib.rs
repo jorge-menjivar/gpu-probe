@@ -21,8 +21,9 @@
 //! [`oneapi_host`] for the Intel `oneAPI` install, and [`vulkan_host`] for the
 //! Vulkan runtime.
 //!
-//! [`process_memory`] answers a narrower question: how much GPU memory one
-//! process is using right now.
+//! [`process_gpu_memory`] answers a narrower question: how much GPU memory one
+//! process is using right now. [`process_ram`] reads its ordinary memory.
+//! Either can be called alone; the full picture takes both.
 //!
 //! Detection is best-effort: [`detect`] returns an empty `Vec` when no GPU is
 //! found or the platform is unsupported — never an error.
@@ -40,6 +41,7 @@ mod kfd;
 mod metal;
 mod nvidia;
 mod oneapi;
+mod ram;
 mod rocm;
 mod vulkan;
 
@@ -613,16 +615,16 @@ pub fn detect() -> Vec<GpuInfo> {
     gpus
 }
 
-/// GPU memory one process is using, as returned by [`process_memory`].
+/// GPU memory one process is using, as returned by [`process_gpu_memory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ProcessMemory {
+pub struct ProcessGpuMemory {
     /// One entry per GPU this crate can see, including the GPUs the process
     /// doesn't use. Empty when it can see none, as on macOS.
-    pub gpus: Vec<GpuProcessMemory>,
+    pub gpus: Vec<GpuMemoryUse>,
 }
 
-impl ProcessMemory {
+impl ProcessGpuMemory {
     /// Memory used across every GPU, or `None` when any part of it is unknown.
     ///
     /// Prefer this to adding up [`gpus`](Self::gpus) by hand: an empty list sums
@@ -641,7 +643,7 @@ impl ProcessMemory {
 /// One process's memory on one GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct GpuProcessMemory {
+pub struct GpuMemoryUse {
     /// The GPU's name, as [`GpuInfo::name`] reports it. Two identical cards
     /// share a name; [`pci_bus_id`](Self::pci_bus_id) tells them apart.
     pub name: String,
@@ -672,8 +674,12 @@ pub struct GpuProcessMemory {
 /// A `pid` that isn't running uses nothing, so it reads as 0 rather than
 /// unknown. Only `pid` itself is counted, not its children.
 ///
+/// This is GPU memory alone. A process also uses ordinary RAM, and one running
+/// its model on the CPU uses nothing else; see [`process_ram`] for that half
+/// and for how to combine the two.
+///
 /// ```no_run
-/// let memory = gpu_probe::process_memory(std::process::id());
+/// let memory = gpu_probe::process_gpu_memory(std::process::id());
 /// match memory.total_bytes() {
 ///     Some(0) => println!("not using the GPU"),
 ///     Some(bytes) => println!("using {bytes} bytes"),
@@ -684,11 +690,47 @@ pub struct GpuProcessMemory {
 /// }
 /// ```
 #[must_use]
-pub fn process_memory(pid: u32) -> ProcessMemory {
-    let mut gpus = nvidia::process_memory(pid);
+pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
+    let mut gpus = nvidia::process_gpu_memory(pid);
     let nvml_answered = !gpus.is_empty();
-    gpus.extend(drm::process_memory(pid, nvml_answered));
-    ProcessMemory { gpus }
+    gpus.extend(drm::process_gpu_memory(pid, nvml_answered));
+    ProcessGpuMemory { gpus }
+}
+
+/// Ordinary memory (RAM) process `pid` is using right now, in bytes, with its
+/// GPU memory left out.
+///
+/// `None` means this system can't say, and is never reported as 0. Only Linux
+/// answers so far, from `/proc/<pid>/status`: the process's private memory, in
+/// RAM or swapped out. Program code and mapped files are not counted, since the
+/// kernel can drop them and read them back. Needs no GPU.
+///
+/// # RAM, GPU memory, or both
+///
+/// This and [`process_gpu_memory`] are separate calls, so ask only for what you
+/// need. Each is half of the picture, though, and either one alone can mislead:
+///
+/// - A model running on the CPU uses no GPU memory, however large it is.
+/// - A model running on the GPU can hold gigabytes there and little here. That
+///   includes integrated GPUs, whose memory physically *is* system RAM but is
+///   not charged to the process as such.
+///
+/// For everything a process uses, read both and add them. If either is `None`,
+/// the total is unknown too, not the half that answered:
+///
+/// ```no_run
+/// let pid = std::process::id();
+/// let gpu = gpu_probe::process_gpu_memory(pid).total_bytes();
+/// let ram = gpu_probe::process_ram(pid);
+/// let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
+/// ```
+///
+/// Treat the sum as close rather than exact. The two are read moments apart,
+/// and RAM that a program lends to the GPU instead of copying can be in both.
+/// A model file that is mapped rather than read in is in neither.
+#[must_use]
+pub fn process_ram(pid: u32) -> Option<u64> {
+    ram::process_ram(pid)
 }
 
 /// Host-wide CUDA properties, or `None` when NVML is unavailable — no NVIDIA
@@ -874,13 +916,13 @@ mod tests {
 
     #[test]
     fn process_total_is_unknown_unless_every_gpu_answers() {
-        let on = |used_bytes| GpuProcessMemory {
+        let on = |used_bytes| GpuMemoryUse {
             name: "Test GPU".to_string(),
             vendor: Vendor::Nvidia,
             pci_bus_id: None,
             used_bytes,
         };
-        let total = |gpus| ProcessMemory { gpus }.total_bytes();
+        let total = |gpus| ProcessGpuMemory { gpus }.total_bytes();
         assert_eq!(total(vec![on(Some(7)), on(Some(5))]), Some(12));
         assert_eq!(total(vec![on(Some(0))]), Some(0), "uses none");
         assert_eq!(total(vec![on(Some(7)), on(None)]), None);
