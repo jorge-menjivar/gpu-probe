@@ -50,7 +50,33 @@ fn detected_gpus_satisfy_invariants() {
             assert!(used <= gpu.total_bytes, "used cannot exceed total");
         }
         // The Display impl must not panic for any detected GPU.
-        assert!(!gpu.to_string().is_empty());
+        assert_ne!(gpu.to_string(), "");
+    }
+}
+
+#[test]
+fn process_gpu_memory_distinguishes_none_from_unknown() {
+    // This test process opens no GPU, so wherever the system can say, the
+    // answer is 0; where it can't, it must be `None`. Nothing else is right.
+    let memory = gpu_probe::process_gpu_memory(std::process::id());
+    for gpu in &memory.gpus {
+        assert!(!gpu.name.is_empty(), "every GPU must have a name");
+        assert!(matches!(gpu.used_bytes, Some(0) | None), "{gpu:?}");
+    }
+    if memory.gpus.is_empty() {
+        assert_eq!(memory.total_bytes(), None, "no visible GPU is not 0");
+    }
+}
+
+#[test]
+fn process_ram_answers_without_a_gpu() {
+    let own = gpu_probe::process_ram(std::process::id());
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        assert!(own.is_some_and(|bytes| bytes > 0), "{own:?}");
+        // Above the kernel's highest possible process ID.
+        assert_eq!(gpu_probe::process_ram(u32::MAX), Some(0), "not running");
+    } else {
+        assert_eq!(own, None, "unknown must not read as 0");
     }
 }
 
@@ -104,7 +130,7 @@ fn arch_target_matches_its_vendor() {
         }
         // Whatever it is, it must render as something a toolchain accepts.
         if let Some(target) = gpu.arch_target {
-            assert!(!target.to_string().is_empty());
+            assert_ne!(target.to_string(), "");
         }
     }
 }
@@ -159,7 +185,7 @@ fn vulkan_host_is_publicly_usable() {
             "every ICD advertises at least Vulkan 1.0",
         );
         // The version is what a caller gates a build on, so it must render.
-        assert!(!vulkan.api_version.to_string().is_empty());
+        assert_ne!(vulkan.api_version.to_string(), "");
         assert_eq!(
             gpu_probe::vulkan_host(),
             Some(vulkan),

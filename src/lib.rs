@@ -21,6 +21,10 @@
 //! [`oneapi_host`] for the Intel `oneAPI` install, and [`vulkan_host`] for the
 //! Vulkan runtime.
 //!
+//! [`process_gpu_memory`] answers a narrower question: how much GPU memory one
+//! process is using right now. [`process_ram`] reads its ordinary memory.
+//! Either can be called alone; the full picture takes both.
+//!
 //! Detection is best-effort: [`detect`] returns an empty `Vec` when no GPU is
 //! found or the platform is unsupported — never an error.
 //!
@@ -30,14 +34,18 @@
 //! }
 //! ```
 
+mod darwin;
 mod drm;
+mod fdinfo;
 mod intel;
 mod kfd;
 mod metal;
 mod nvidia;
 mod oneapi;
+mod ram;
 mod rocm;
 mod vulkan;
+mod wddm;
 
 /// GPU hardware vendor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +617,138 @@ pub fn detect() -> Vec<GpuInfo> {
     gpus
 }
 
+/// GPU memory one process is using, as returned by [`process_gpu_memory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProcessGpuMemory {
+    /// One entry per GPU this crate can see, including the GPUs the process
+    /// doesn't use. Empty when it can see none, as on an Intel Mac.
+    pub gpus: Vec<GpuMemoryUse>,
+}
+
+impl ProcessGpuMemory {
+    /// Memory used across every GPU, or `None` when any part of it is unknown.
+    ///
+    /// Prefer this to adding up [`gpus`](Self::gpus) by hand: an empty list sums
+    /// to 0, but means "can't say" and is `None` here.
+    #[must_use]
+    pub fn total_bytes(&self) -> Option<u64> {
+        if self.gpus.is_empty() {
+            return None;
+        }
+        self.gpus.iter().try_fold(0, |total: u64, gpu| {
+            Some(total.saturating_add(gpu.used_bytes?))
+        })
+    }
+}
+
+/// One process's memory on one GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GpuMemoryUse {
+    /// The GPU's name, as [`GpuInfo::name`] reports it. Two identical cards
+    /// share a name; [`pci_bus_id`](Self::pci_bus_id) tells them apart.
+    pub name: String,
+    /// Hardware vendor.
+    pub vendor: Vendor,
+    /// The GPU's PCI address as Linux writes it, e.g. `0000:0a:00.0`.
+    pub pci_bus_id: Option<String>,
+    /// Memory the process holds on this GPU, in bytes. `Some(0)` means it holds
+    /// none; `None` means this system can't say, and is never reported as 0.
+    ///
+    /// Counts the same memory as [`GpuInfo::used_bytes`]: VRAM on a dedicated
+    /// card, and on an integrated GPU the shared memory its buffers live in.
+    pub used_bytes: Option<u64>,
+}
+
+/// GPU memory process `pid` is using right now, per GPU.
+///
+/// | system | source | unknown (`None`) when |
+/// |:-------|:-------|:----------------------|
+/// | NVIDIA on Linux | NVML's process lists | NVML gives no figure |
+/// | Windows, any GPU | Windows' `GPU Process Memory` counters; NVML for a card Windows doesn't manage (TCC) | the counters aren't working |
+/// | AMD, Intel on Linux | `/proc/<pid>/fdinfo` | the process belongs to another user, or the kernel lacks the memory keys |
+/// | Apple Silicon | the kernel's graphics accounting | the process belongs to another user |
+/// | Intel Mac | none | always; no GPU is listed |
+///
+/// A single reading: nothing is started, cached or watched, and it is cheap
+/// enough to call every few seconds, though the first call on Windows takes a
+/// fraction of a second. It shares [`detect`]'s one NVML handle.
+///
+/// A `pid` that isn't running uses nothing, so it reads as 0 rather than
+/// unknown. Only `pid` itself is counted, not its children.
+///
+/// This is GPU memory alone. A process also uses ordinary RAM, and one running
+/// its model on the CPU uses nothing else; see [`process_ram`] for that half
+/// and for how to combine the two.
+///
+/// ```no_run
+/// let memory = gpu_probe::process_gpu_memory(std::process::id());
+/// match memory.total_bytes() {
+///     Some(0) => println!("not using the GPU"),
+///     Some(bytes) => println!("using {bytes} bytes"),
+///     None => println!("this system can't say"),
+/// }
+/// for gpu in &memory.gpus {
+///     println!("{}: {:?}", gpu.name, gpu.used_bytes);
+/// }
+/// ```
+#[must_use]
+pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
+    let mut gpus = nvidia::process_gpu_memory(pid);
+    let nvml_answered = !gpus.is_empty();
+    gpus.extend(drm::process_gpu_memory(pid, nvml_answered));
+    gpus.extend(darwin::process_gpu_memory(pid));
+    ProcessGpuMemory {
+        gpus: wddm::process_gpu_memory(pid, gpus),
+    }
+}
+
+/// Ordinary memory (RAM) process `pid` is using right now, in bytes, with its
+/// GPU memory left out.
+///
+/// `None` means this system can't say, and is never reported as 0. Needs no
+/// GPU. Program code and mapped files are not counted, since the system can drop
+/// them and read them back.
+///
+/// | system | what is counted |
+/// |:-------|:----------------|
+/// | Linux | private memory, in RAM or swapped out |
+/// | macOS | the footprint Activity Monitor shows, less its graphics part; another user's process is unknown |
+/// | Windows | the private working set Task Manager shows, which leaves out memory that has been paged out; unknown before Windows 10 22H2 |
+///
+/// # RAM, GPU memory, or both
+///
+/// This and [`process_gpu_memory`] are separate calls, so ask only for what you
+/// need. Each is half of the picture, though, and either one alone can mislead:
+///
+/// - A model running on the CPU uses no GPU memory, however large it is.
+/// - A model running on the GPU can hold gigabytes there and little here. That
+///   includes integrated GPUs, whose memory physically *is* system RAM but is
+///   not charged to the process as such.
+///
+/// For everything a process uses, read both and add them. If either is `None`,
+/// the total is unknown too, not the half that answered:
+///
+/// ```no_run
+/// let pid = std::process::id();
+/// let gpu = gpu_probe::process_gpu_memory(pid).total_bytes();
+/// let ram = gpu_probe::process_ram(pid);
+/// let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
+/// ```
+///
+/// Treat the sum as close rather than exact. The two are read moments apart,
+/// and RAM that a program lends to the GPU instead of copying can be in both.
+/// On Windows with an integrated GPU the overlap can be large: graphics memory
+/// the program writes to directly counts as its RAM too, so the sum can be up to
+/// the whole GPU figure too high. Each figure is still right on its own.
+/// A model file that is mapped rather than read in can be in neither, even when
+/// the GPU reads straight from it.
+#[must_use]
+pub fn process_ram(pid: u32) -> Option<u64> {
+    ram::process_ram(pid)
+}
+
 /// Host-wide CUDA properties, or `None` when NVML is unavailable — no NVIDIA
 /// driver, the `nvidia` feature disabled, no device, or a driver reporting
 /// values that aren't usable.
@@ -791,11 +931,26 @@ mod tests {
     }
 
     #[test]
+    fn process_total_is_unknown_unless_every_gpu_answers() {
+        let on = |used_bytes| GpuMemoryUse {
+            name: "Test GPU".to_string(),
+            vendor: Vendor::Nvidia,
+            pci_bus_id: None,
+            used_bytes,
+        };
+        let total = |gpus| ProcessGpuMemory { gpus }.total_bytes();
+        assert_eq!(total(vec![on(Some(7)), on(Some(5))]), Some(12));
+        assert_eq!(total(vec![on(Some(0))]), Some(0), "uses none");
+        assert_eq!(total(vec![on(Some(7)), on(None)]), None);
+        assert_eq!(total(Vec::new()), None, "no visible GPU is not 0");
+    }
+
+    #[test]
     fn detect_never_panics() {
         // Environment-dependent (may be empty on headless CI); exercise the
         // full path plus the Display impl without asserting a GPU exists.
         for gpu in detect() {
-            assert!(!gpu.name.is_empty());
+            assert_ne!(gpu.name, "");
             let _ = gpu.to_string();
         }
     }
@@ -970,7 +1125,7 @@ mod tests {
     fn detect_results_have_consistent_memory_fields() {
         // Environment-dependent; asserts invariants only for whatever is present.
         for gpu in detect() {
-            assert!(!gpu.name.is_empty());
+            assert_ne!(gpu.name, "");
             if let Some(free) = gpu.free_bytes {
                 assert!(free <= gpu.total_bytes, "free must not exceed total");
             }
