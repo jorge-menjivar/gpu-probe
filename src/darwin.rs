@@ -1,26 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One process's memory on macOS, from the kernel's own accounting:
-//! `task_info(TASK_VM_INFO)`, declared in the SDK's `mach/task_info.h`.
-//!
-//! The kernel keeps a *footprint* per process, the figure Activity Monitor
-//! shows as "Memory", and tags the part of it that belongs to graphics. On
-//! Apple Silicon both come out of one pool, so the footprint splits cleanly:
-//! the tagged part is GPU memory and the rest is RAM. One reading supplies both
-//! figures, and added together they give the footprint back.
+//! One process's memory on macOS, from `task_info(TASK_VM_INFO)`. The kernel
+//! tags the graphics part of a process's footprint: that part is GPU memory,
+//! and the rest is RAM.
 
-/// A process's footprint, split by what it is for.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TaskMemory {
-    /// Graphics memory, including pages the kernel has compressed.
     pub graphics: u64,
-    /// Everything else in the footprint.
     pub ram: u64,
 }
 
-/// Split a footprint. The kernel's balances are signed; a negative one, or a
-/// graphics part larger than the whole, is not a usable reading.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 fn split(footprint: u64, graphics: i64, graphics_compressed: i64) -> Option<TaskMemory> {
     let graphics = u64::try_from(graphics)
         .ok()?
@@ -38,9 +28,7 @@ mod sys {
     pub const KERN_SUCCESS: c_int = 0;
     pub const TASK_VM_INFO: u32 = 22;
 
-    /// `task_vm_info` up to revision 3, which added the per-tag ledgers. The
-    /// kernel fills whole revisions up to the size it is given, so later fields
-    /// are simply not asked for.
+    /// `task_vm_info` up to revision 3, the first with the graphics figures.
     #[repr(C)]
     #[derive(Default)]
     pub struct TaskVmInfo {
@@ -57,7 +45,6 @@ mod sys {
         pub neural: [i64; 4],
     }
 
-    /// `TASK_VM_INFO_REV3_COUNT`: the struct's size in 32-bit words.
     pub const TASK_VM_INFO_REV3_COUNT: u32 = 84;
     const _: () = assert!(size_of::<TaskVmInfo>() == TASK_VM_INFO_REV3_COUNT as usize * 4);
 
@@ -77,8 +64,6 @@ mod sys {
     }
 }
 
-/// True when no process has this ID. A process that exists but belongs to
-/// someone else fails with a permission error instead.
 #[cfg(target_os = "macos")]
 fn is_gone(pid: i32) -> bool {
     const ESRCH: i32 = 3;
@@ -87,8 +72,6 @@ fn is_gone(pid: i32) -> bool {
     result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
 }
 
-/// Read a process's memory. `None` when the kernel refuses, normally because
-/// the process belongs to another user. One that isn't running holds nothing.
 #[cfg(target_os = "macos")]
 pub(crate) fn task_memory(pid: u32) -> Option<TaskMemory> {
     const NOTHING: TaskMemory = TaskMemory {
@@ -140,7 +123,6 @@ pub(crate) fn task_memory(pid: u32) -> Option<TaskMemory> {
     )
 }
 
-/// The chip's name, e.g. `Apple M2`, or `None` on an Intel Mac.
 #[cfg(target_os = "macos")]
 fn apple_chip() -> Option<String> {
     let mut buffer = [0u8; 128];
@@ -164,8 +146,6 @@ fn apple_chip() -> Option<String> {
     name.starts_with("Apple").then(|| name.to_string())
 }
 
-/// Memory process `pid` holds on an Apple GPU. Empty on an Intel Mac, where
-/// graphics memory may be on a separate card the footprint knows nothing about.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_gpu_memory(pid: u32) -> Vec<crate::GpuMemoryUse> {
     let Some(name) = apple_chip() else {
@@ -218,7 +198,6 @@ mod tests {
         assert!(own.ram > 0);
         let gone = task_memory(u32::MAX).expect("a process that isn't running");
         assert_eq!((gone.graphics, gone.ram), (0, 0));
-        // launchd is root's: unknown unless the tests themselves run as root.
         assert!(task_memory(1).is_none_or(|memory| memory.ram > 0));
     }
 

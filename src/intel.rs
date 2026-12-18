@@ -1,35 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Intel GPU architecture identification from the PCI device id.
+//! Intel GPU architecture from the PCI device id, since `i915` and `xe` publish
+//! no architecture. Unknown ids report `None`: a wrong answer would be worse
+//! than none.
 //!
-//! Neither `i915` nor `xe` publishes an architecture anywhere a caller can read
-//! it — there is no Intel equivalent of AMD's KFD topology, and the canonical
-//! answer (`ze_device_ip_version_ext_t`) requires linking Level Zero. What is
-//! readable is the PCI device id in `/sys/class/drm/card*/device/device`, which
-//! identifies the family.
-//!
-//! The mapping is therefore data rather than mechanism, and it is the part that
-//! can be wrong. It is deliberately coarse and deliberately incomplete:
-//!
-//! - Ids are matched by **range**, one per architecture, not per SKU. Getting
-//!   the family right for a whole generation is far more tractable than getting
-//!   every product id right, and the family is what callers act on.
-//! - Anything unrecognised reports `None`. Pre-Xe integrated graphics (Gen9
-//!   through Gen11 — Skylake to Ice Lake) are not mapped at all. Reporting
-//!   nothing is the honest answer for an id this table has never seen; a wrong
-//!   architecture would be worse than an absent one, because a caller would act
-//!   on it.
-//!
-//! **Unverified against real hardware.** Written without an Intel GPU to test
-//! against. The ranges below are the assumption to confirm first: read
-//! `/sys/class/drm/card*/device/device` on a real machine and check it against
-//! what `ocloc -device` or Level Zero reports for the same part.
+//! Not verified on real hardware. Check the ranges against `ocloc -device`
+//! first.
 
 use crate::IntelArch;
 
-/// PCI device id ranges, one per architecture family. Inclusive on both ends.
-///
-/// Ranges rather than exact ids so an unlisted SKU within a known generation
-/// still resolves, which is the common case as new parts ship.
+/// Inclusive ranges, so an unlisted model in a known generation still resolves.
 const FAMILIES: &[(u16, u16, IntelArch)] = &[
     // DG1 — the first discrete Xe part.
     (0x4905, 0x4909, IntelArch::XeLp),
@@ -53,9 +32,7 @@ const FAMILIES: &[(u16, u16, IntelArch)] = &[
     (0xE200, 0xE2FF, IntelArch::Xe2),
 ];
 
-/// Architecture family for a PCI device id, or `None` when the id is outside
-/// every known range.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 pub(crate) fn arch_for_device_id(id: u16) -> Option<IntelArch> {
     FAMILIES
         .iter()
@@ -63,8 +40,7 @@ pub(crate) fn arch_for_device_id(id: u16) -> Option<IntelArch> {
         .map(|&(_, _, arch)| arch)
 }
 
-/// Parse a sysfs PCI id file (`0x56a0`) into its numeric value.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 pub(crate) fn parse_device_id(content: &str) -> Option<u16> {
     let text = content.trim();
     let digits = text
@@ -86,7 +62,6 @@ mod tests {
 
     #[test]
     fn rejects_ids_without_a_hex_prefix() {
-        // The bare form would be ambiguous with decimal, so it is not accepted.
         assert_eq!(parse_device_id("56a0"), None);
         assert_eq!(parse_device_id("0xzzzz"), None);
         assert_eq!(parse_device_id("0x1ffff"), None, "wider than u16");
@@ -95,10 +70,8 @@ mod tests {
 
     #[test]
     fn maps_discrete_parts_to_their_family() {
-        // A770 / A750, and a Battlemage B580.
         assert_eq!(arch_for_device_id(0x56A0), Some(IntelArch::XeHpg));
         assert_eq!(arch_for_device_id(0xE20B), Some(IntelArch::Xe2));
-        // DG1 and Ponte Vecchio.
         assert_eq!(arch_for_device_id(0x4905), Some(IntelArch::XeLp));
         assert_eq!(arch_for_device_id(0x0BD5), Some(IntelArch::XeHpc));
     }
@@ -129,18 +102,14 @@ mod tests {
 
     #[test]
     fn unknown_ids_report_nothing_rather_than_guessing() {
-        // Pre-Xe integrated graphics are deliberately unmapped: Skylake (Gen9)
-        // and Ice Lake (Gen11).
         assert_eq!(arch_for_device_id(0x1912), None, "Skylake GT2");
         assert_eq!(arch_for_device_id(0x8A52), None, "Ice Lake");
-        // A device id no range covers.
         assert_eq!(arch_for_device_id(0x0000), None);
         assert_eq!(arch_for_device_id(0xFFFF), None);
     }
 
     #[test]
     fn ranges_do_not_overlap() {
-        // Overlapping ranges would make the result depend on table order.
         for (i, &(first, last, _)) in FAMILIES.iter().enumerate() {
             assert!(first <= last, "range {i} is inverted");
             for &(other_first, other_last, _) in &FAMILIES[i + 1..] {

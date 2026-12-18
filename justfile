@@ -16,9 +16,11 @@ fmt-check:
 fmt:
     cargo fmt --all
 
-# Lint with the exact flags the CI `clippy` job enforces (pedantic + warnings + unused_must_use as errors).
+# Needs the Windows target: `rustup target add x86_64-pc-windows-msvc`.
+# Lint this system's code and the Windows code, with the exact flags the CI `clippy` job enforces.
 lint:
     cargo clippy --all-targets --all-features --workspace -- -W clippy::pedantic -D warnings -W unused_must_use
+    cargo clippy --all-targets --all-features --workspace --target x86_64-pc-windows-msvc -- -W clippy::pedantic -D warnings -W unused_must_use
 
 # Run the full test suite (default features).
 test:

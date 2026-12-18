@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Apple/macOS detection via `system_profiler SPDisplaysDataType`, `sysctl
-//! hw.memsize` and `vm_stat`. No Metal framework linkage required. Apple
-//! Silicon uses a unified memory architecture (no dedicated VRAM), so
-//! `total_bytes` falls back to total physical memory and the used/free split
-//! comes from system-wide paging statistics.
+//! Apple detection via `system_profiler`, `sysctl` and `vm_stat`. Apple Silicon
+//! has no dedicated VRAM, so its total is physical memory and its used/free
+//! split is system-wide.
 
-/// Map a vendor id as printed by `system_profiler` (e.g. `0x106b`) to a
-/// [`Vendor`](crate::Vendor).
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 fn vendor_from_id(id: &str) -> crate::Vendor {
     use crate::Vendor;
     match id.trim().to_ascii_lowercase().as_str() {
@@ -19,9 +15,7 @@ fn vendor_from_id(id: &str) -> crate::Vendor {
     }
 }
 
-/// Parse a `system_profiler` VRAM value like `"8 GB"` or `"1536 MB"` into bytes
-/// (binary units).
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 fn parse_vram(value: &str) -> Option<u64> {
     let (num, unit) = value.trim().split_once(' ')?;
     let amount: u64 = num.trim().parse().ok()?;
@@ -34,27 +28,20 @@ fn parse_vram(value: &str) -> Option<u64> {
     Some(amount * mult)
 }
 
-/// Parse `sysctl -n hw.memsize` output (a decimal byte count).
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 fn parse_memsize(content: &str) -> Option<u64> {
     content.trim().parse().ok()
 }
 
-/// Pull the page size out of the `vm_stat` header, which reads
-/// `Mach Virtual Memory Statistics: (page size of 16384 bytes)`.
-///
-/// Taken from the report itself rather than `hw.pagesize` so the counts and
-/// their multiplier always come from the same source: Apple Silicon pages are
-/// 16 KiB where Intel Macs use 4 KiB, and mixing the two would be off by 4x.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+/// The page size comes from the report itself, not `hw.pagesize`, so the counts
+/// and their multiplier always match.
+#[allow(dead_code)]
 fn parse_page_size(text: &str) -> Option<u64> {
     let rest = text.split_once("page size of ")?.1;
     rest.split_once(" bytes")?.0.trim().parse().ok()
 }
 
-/// Look up one `Pages ...: <count>.` row in `vm_stat` output. The trailing
-/// period is part of the format, not the number.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+#[allow(dead_code)]
 fn page_count(text: &str, key: &str) -> Option<u64> {
     for line in text.lines() {
         if let Some(value) = line.trim().strip_prefix(key) {
@@ -64,19 +51,11 @@ fn page_count(text: &str, key: &str) -> Option<u64> {
     None
 }
 
-/// Bytes in use, as macOS itself accounts for them: resident anonymous and
-/// kernel pages (`active` + `wired down`) plus the compressor's footprint.
-/// This is the figure Activity Monitor labels "Memory Used".
-///
-/// Apple Silicon shares one pool between CPU and GPU, so system-wide usage *is*
-/// the GPU's usage; there is no separate VRAM to account for. Callers apply
-/// this only to unified-memory GPUs — a discrete card on an Intel Mac reports
-/// its own VRAM and must not be described by these numbers.
-///
-/// Reads *occupied by* rather than *stored in* the compressor: the former is
-/// the compressor's real physical footprint, while the latter counts pages as
-/// they were before compression and routinely exceeds installed memory.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+/// Active, wired and compressed pages: the figure Activity Monitor calls
+/// "Memory Used". Only for unified memory. Reads pages *occupied by* the
+/// compressor, since *stored in* counts them before compression and can exceed
+/// installed memory.
+#[allow(dead_code)]
 fn parse_vm_stat_used(text: &str) -> Option<u64> {
     let page_size = parse_page_size(text)?;
     let active = page_count(text, "Pages active:")?;
@@ -88,22 +67,10 @@ fn parse_vm_stat_used(text: &str) -> Option<u64> {
         .checked_mul(page_size)
 }
 
-/// Parse plain-text `system_profiler SPDisplaysDataType` output into one
-/// Metal GPU family for an Apple Silicon chip name — `Apple M2 Pro` is
-/// `apple8`.
-///
-/// Derived from the name rather than queried, because the real source is
-/// `MTLDevice.supportsFamily()`, which means linking Metal. Chips this table
-/// does not know report `None`: a wrong family would be acted on, an absent one
-/// would not. Non-Apple chipsets (`AMD Radeon Pro 5500M` on an Intel Mac) fall
-/// out naturally, since the prefix will not match.
-///
-/// The rows come from Apple's published Metal Feature Set Tables (May 21,
-/// 2026), which list M1 as `Apple7`, M2 as `Apple8`, M3 and M4 as `Apple9`, and
-/// M5 as `Apple10`. Apple documents these per *series*, so one row covers a
-/// generation's Pro, Max and Ultra variants — which is what falls out of
-/// reading only the leading digits.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+/// Metal GPU family for an Apple Silicon chip name, from Apple's Metal Feature
+/// Set Tables (May 21, 2026). Unknown chips report `None`, since a wrong family
+/// would be acted on.
+#[allow(dead_code)]
 fn apple_family(name: &str) -> Option<crate::AppleFamily> {
     let rest = name.strip_prefix("Apple M")?;
     let end = rest
@@ -121,10 +88,9 @@ fn apple_family(name: &str) -> Option<crate::AppleFamily> {
     Some(crate::AppleFamily::new(generation))
 }
 
-/// [`GpuInfo`](crate::GpuInfo) per "Chipset Model:" block. `total_bytes` is `0`
-/// when no VRAM line is present (Apple Silicon unified memory); callers
-/// backfill it from physical memory.
-#[allow(dead_code)] // used on macOS + in tests; unused on other targets
+/// `total_bytes` is 0 when there is no VRAM line (Apple Silicon). Callers fill
+/// it in from physical memory.
+#[allow(dead_code)]
 fn parse_system_profiler(text: &str) -> Vec<crate::GpuInfo> {
     use crate::{GpuInfo, Vendor};
 
@@ -143,7 +109,6 @@ fn parse_system_profiler(text: &str) -> Vec<crate::GpuInfo> {
             });
         } else if let Some(gpu) = gpus.last_mut() {
             if let Some(v) = line.strip_prefix("Vendor:") {
-                // e.g. "Apple (0x106b)" — pull out the parenthesized id.
                 if let Some(id) = v.split('(').nth(1).and_then(|s| s.split(')').next()) {
                     gpu.vendor = vendor_from_id(id);
                 }
@@ -172,14 +137,9 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
             parse_system_profiler(&String::from_utf8_lossy(&o.stdout))
         });
 
-    // Apple Silicon reports no VRAM line — backfill from physical memory, and
-    // with it the unified pool's usage. A zero total is what marks a GPU as
-    // unified here, so a discrete card that already reported its own VRAM keeps
-    // the `None` split rather than being handed system-wide figures.
+    // A zero total marks unified memory here. A discrete card that reported its
+    // own VRAM must not get system-wide figures.
     let memsize = sysctl_memsize();
-    // Read lazily, the way the DRM probe defers its system-memory lookup: the
-    // split costs a subprocess, and an Intel Mac with only a discrete card
-    // never needs one.
     let mut split: Option<(Option<u64>, Option<u64>)> = None;
     for gpu in &mut gpus {
         if gpu.total_bytes == 0
@@ -191,7 +151,6 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
             gpu.free_bytes = free;
         }
     }
-    // Nothing was parsed, so the loop above never ran and never read the split.
     if gpus.is_empty()
         && let Some(mem) = memsize
     {
@@ -208,10 +167,8 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
     gpus
 }
 
-/// The `(used, free)` split of a unified pool of `total` bytes, or `(None,
-/// None)` when `vm_stat` is unavailable or reports more than is installed —
-/// a total that small would make `free` underflow, and a partial answer is
-/// worse than admitting the split is unknown.
+/// `(None, None)` when `vm_stat` is unavailable or reports more than is
+/// installed, which would make `free` underflow.
 #[cfg(target_os = "macos")]
 fn unified_split(total: u64) -> (Option<u64>, Option<u64>) {
     let Some(used) = vm_stat_used().filter(|&used| used <= total) else {
@@ -258,7 +215,6 @@ mod tests {
         assert_eq!(apple_family("Apple M2 Pro"), Some(AppleFamily::new(8)));
         assert_eq!(apple_family("Apple M3 Ultra"), Some(AppleFamily::new(9)));
         assert_eq!(apple_family("Apple M4"), Some(AppleFamily::new(9)));
-        // M5 is the first generation on apple10.
         assert_eq!(apple_family("Apple M5"), Some(AppleFamily::new(10)));
         assert_eq!(apple_family("Apple M5 Pro"), Some(AppleFamily::new(10)));
         assert_eq!(apple_family("Apple M5 Max"), Some(AppleFamily::new(10)));
@@ -266,7 +222,6 @@ mod tests {
 
     #[test]
     fn two_digit_families_render_unpacked() {
-        // `apple10` must not collapse to `apple1`.
         assert_eq!(
             apple_family("Apple M5").map(|family| family.to_string()),
             Some("apple10".to_string())
@@ -275,11 +230,8 @@ mod tests {
 
     #[test]
     fn unknown_chips_report_no_family() {
-        // A generation this table predates must not be guessed at.
         assert_eq!(apple_family("Apple M9"), None);
-        // Multi-digit chips must not be read as their first digit.
         assert_eq!(apple_family("Apple M10"), None, "not M1");
-        // Intel Macs and the sysctl fallback name.
         assert_eq!(apple_family("AMD Radeon Pro 5500M"), None);
         assert_eq!(apple_family("Intel Iris Plus Graphics"), None);
         assert_eq!(apple_family("Apple GPU"), None);
@@ -349,7 +301,6 @@ mod tests {
     #[test]
     fn empty_output_yields_no_gpus() {
         assert_eq!(parse_system_profiler(""), []);
-        // Lines before any "Chipset Model:" have no GPU to attach to.
         assert_eq!(
             parse_system_profiler("Graphics/Displays:\n      VRAM (Total): 8 GB\n"),
             []
@@ -361,7 +312,6 @@ mod tests {
         let text = "      Chipset Model: Mystery GPU\n      Vendor: sieve\n";
         let gpus = parse_system_profiler(text);
         assert_eq!(gpus.len(), 1);
-        // No "(id)" to parse, so the Apple default placed at block start stands.
         assert_eq!(gpus[0].vendor, Vendor::Apple);
     }
 
@@ -392,8 +342,6 @@ mod tests {
         assert_eq!(parse_memsize("0"), Some(0));
     }
 
-    /// A representative `vm_stat` report on a 16 KiB-page host, trimmed to the
-    /// rows the parser reads plus the compressor pair it must tell apart.
     const VM_STAT: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
                            Pages free:                                     3480.\n\
                            Pages active:                                  77803.\n\
@@ -415,17 +363,13 @@ mod tests {
 
     #[test]
     fn sums_used_pages_the_way_activity_monitor_does() {
-        // active + wired + compressor, at 16 KiB per page.
         let expected = (77803 + 137_287 + 192_142) * 16384;
         assert_eq!(parse_vm_stat_used(VM_STAT), Some(expected));
-        // Sums to a plausible fraction of installed memory, not a multiple.
         assert!(expected < 8 * 1024 * 1024 * 1024);
     }
 
     #[test]
     fn used_counts_the_compressor_footprint_not_its_contents() {
-        // "stored in" is the pre-compression count and dwarfs installed memory;
-        // reading it instead of "occupied by" overshoots by several times.
         let stored = 1_263_882u64 * 16384;
         assert!(
             stored > 8 * 1024 * 1024 * 1024,
@@ -436,8 +380,6 @@ mod tests {
 
     #[test]
     fn vm_stat_parsing_needs_every_field() {
-        // A report missing any row the sum needs yields nothing, rather than
-        // silently undercounting.
         assert_eq!(parse_vm_stat_used(""), None);
         assert_eq!(parse_page_size("Pages free: 1.\n"), None);
         let no_wired = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\

@@ -20,3 +20,6 @@
     # NVIDIA support via NVML (`libnvidia-ml`, loaded at runtime). Disable to
     # drop the `nvml-wrapper` dependency entirely (e.g. AMD/Apple-only builds).
     nvidia = ["dep:nvml-wrapper"]
+
+[lints.clippy]
+    undocumented_unsafe_blocks = "warn"

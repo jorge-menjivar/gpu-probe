@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One process's ordinary memory, from `/proc/<pid>/status` on Linux,
-//! the footprint on macOS, and the private working set on Windows. The
-//! counterpart of the GPU figure, and deliberately free of it: see
-//! [`process_ram`](crate::process_ram) for how the two relate.
+//! One process's RAM, without its GPU memory. See
+//! [`process_ram`](crate::process_ram).
 
-/// Private memory in a `/proc/<pid>/status` file: anonymous pages in RAM plus
-/// those swapped out.
-///
-/// File-backed pages are left out. They are mostly program code and mapped
-/// files, which the kernel can drop and read back. `None` when either line is
-/// missing, as for a kernel thread or a process that has exited but not been
-/// reaped.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+/// Anonymous pages in RAM plus those swapped out. File-backed pages are left
+/// out, since the kernel can drop them and read them back.
+#[allow(dead_code)]
 fn parse_private(status: &str) -> Option<u64> {
     let field = |name: &str| -> Option<u64> {
         let (_, value) = status
@@ -28,13 +21,11 @@ fn parse_private(status: &str) -> Option<u64> {
 pub(crate) fn process_ram(pid: u32) -> Option<u64> {
     match std::fs::read_to_string(format!("/proc/{pid}/status")) {
         Ok(status) => parse_private(&status),
-        // Not running, so it holds nothing: the same answer the GPU call gives.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
     }
 }
 
-/// The footprint less its graphics part, so the two calls never overlap.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_ram(pid: u32) -> Option<u64> {
     crate::darwin::task_memory(pid).map(|memory| memory.ram)

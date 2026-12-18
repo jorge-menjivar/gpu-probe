@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NVIDIA detection via NVML (`libnvidia-ml`), loaded at runtime from the
-//! installed driver. The CUDA toolkit is **not** required and nothing links at
-//! build time — `nvml-wrapper` `dlopen`s the library lazily, so a host without
-//! an NVIDIA driver simply yields no GPUs.
-//!
-//! Gated behind the default `nvidia` feature; build with
-//! `default-features = false` to drop the `nvml-wrapper` dependency entirely.
+//! NVIDIA detection via NVML, loaded at runtime from the installed driver, so a
+//! host without one yields no GPUs. Behind the default `nvidia` feature.
 
 #[cfg(feature = "nvidia")]
 use crate::{ArchTarget, ComputeCapability, CudaHost, CudaVersion, GpuInfo, GpuMemoryUse, Vendor};
@@ -16,44 +11,26 @@ use nvml_wrapper::{
 #[cfg(feature = "nvidia")]
 use std::sync::OnceLock;
 
-/// The process-wide NVML handle.
-///
-/// NVML is initialized at most once and **never shut down**. This is
-/// deliberate, not an oversight: cycling `nvmlInit`/`nvmlShutdown` permanently
-/// costs one file descriptor per cycle (an `eventfd` that shutdown does not
-/// return), so a caller polling [`detect`](crate::detect) on a timer exhausts
-/// its fd table and can no longer `accept()` connections. Holding one handle is
-/// flat across calls, and queries against it still return live values — so
-/// `memory_info()` readouts stay current.
-///
-/// Do not add a shutdown or make this handle droppable.
+/// The process-wide NVML handle. Never shut it down: each
+/// `nvmlInit`/`nvmlShutdown` cycle leaks a file descriptor, so a caller polling
+/// on a timer would run out.
 #[cfg(feature = "nvidia")]
 static NVML: OnceLock<Nvml> = OnceLock::new();
 
-/// The shared NVML handle, initializing it on first use.
-///
-/// Only *success* is cached. A failed init allocates no file descriptors, so
-/// retrying costs nothing but a failed `dlopen`; caching the failure instead
-/// would mean a host whose driver loads after the first call — or a daemon that
-/// starts before the driver is up — reports "no NVIDIA GPU" until it restarts.
+/// Only success is cached, so a driver that loads after the first call is still
+/// found.
 #[cfg(feature = "nvidia")]
 fn nvml() -> Option<&'static Nvml> {
     if let Some(nvml) = NVML.get() {
         return Some(nvml);
     }
     let nvml = Nvml::init().ok()?;
-    // A concurrent first call may have won the race, in which case our handle
-    // is dropped here and theirs is returned. `nvmlInit`/`nvmlShutdown` are
-    // reference counted, so the winner's handle stays valid. This costs one fd,
-    // once, and only when two threads make the very first call simultaneously.
+    // Another thread may have won the race. Its handle is returned and ours is
+    // dropped.
     Some(NVML.get_or_init(|| nvml))
 }
 
-/// Read a device's compute capability, rejecting values NVML shouldn't produce.
-///
-/// NVML reports these as signed and a misbehaving driver can return negatives.
-/// Reject them here rather than casting them into huge unsigned values and
-/// making every caller re-derive the check.
+/// NVML reports these as signed, and a misbehaving driver can return negatives.
 #[cfg(feature = "nvidia")]
 fn device_compute_capability(device: &nvml_wrapper::Device<'_>) -> Option<ComputeCapability> {
     let capability = device.cuda_compute_capability().ok()?;
@@ -91,23 +68,17 @@ pub(crate) fn detect() -> Vec<GpuInfo> {
     gpus
 }
 
-/// Host-wide CUDA properties, read from the same shared NVML handle as
-/// [`detect`] so the process keeps exactly one NVML owner.
 #[cfg(feature = "nvidia")]
 pub(crate) fn cuda_host() -> Option<CudaHost> {
     let nvml = nvml()?;
 
-    // Compute capability is per-device — and is also reported that way on
-    // `GpuInfo` — but consumers use this struct to choose one build target for
-    // the host, so device 0 is the meaningful answer here.
+    // Device 0 stands for the host, since callers use this to choose one build.
     let compute_capability = device_compute_capability(&nvml.device_by_index(0).ok()?)?;
 
     let packed = nvml.sys_cuda_driver_version().ok()?;
     if packed <= 0 {
         return None;
     }
-    // NVML packs this as `major * 1000 + minor * 10`; let the binding unpack it
-    // rather than open-coding the arithmetic.
     let driver_version = CudaVersion {
         major: u32::try_from(nvml_wrapper::cuda_driver_version_major(packed)).ok()?,
         minor: u32::try_from(nvml_wrapper::cuda_driver_version_minor(packed)).ok()?,
@@ -119,17 +90,12 @@ pub(crate) fn cuda_host() -> Option<CudaHost> {
     })
 }
 
-/// Memory process `pid` holds according to one device's process lists, where a
-/// list NVML could not produce is `None`.
+/// Entries for one process are merged, never added: a process using CUDA and
+/// Vulkan is in both lists, each with its whole usage. Only separate MIG
+/// instances add up.
 ///
-/// A process using both CUDA and Vulkan is in the compute *and* the graphics
-/// list, and each entry carries the process's whole usage rather than that
-/// API's share — so entries for one process are merged, never added. Only
-/// separate MIG instances, which have separate memory, add up.
-///
-/// `None` means NVML can't say: it listed the process without a figure (always
-/// the case under Windows' WDDM), or the process is missing while a list is
-/// too. Missing from a complete set of lists is a real `Some(0)`.
+/// `None` means NVML can't say. Missing from a complete set of lists is a real
+/// `Some(0)`.
 #[cfg(feature = "nvidia")]
 fn listed_memory(pid: u32, lists: &[Option<Vec<ProcessInfo>>]) -> Option<u64> {
     let mut instances = Vec::new();
@@ -140,8 +106,6 @@ fn listed_memory(pid: u32, lists: &[Option<Vec<ProcessInfo>>]) -> Option<u64> {
             UsedGpuMemory::Unavailable => None,
         };
         match instances.iter_mut().find(|(seen, _)| *seen == instance) {
-            // `None` orders below any figure, so a known one wins. The lists
-            // are read moments apart, so two known ones can differ slightly.
             Some((_, merged)) => *merged = used.max(*merged),
             None => instances.push((instance, used)),
         }
@@ -154,10 +118,8 @@ fn listed_memory(pid: u32, lists: &[Option<Vec<ProcessInfo>>]) -> Option<u64> {
         .try_fold(0, |sum: u64, (_, used)| Some(sum.saturating_add(used?)))
 }
 
-/// Read a device's process lists: compute, graphics, and MPS clients.
-///
-/// MPS is the exception to "a failed list is unknown": a driver or GPU without
-/// MPS support has no MPS clients, so that list is empty rather than missing.
+/// A driver or GPU without MPS support has no MPS clients, so that list is
+/// empty rather than unknown.
 #[cfg(feature = "nvidia")]
 fn process_lists(device: &nvml_wrapper::Device<'_>) -> [Option<Vec<ProcessInfo>>; 3] {
     let mps = match device.mps_running_compute_processes() {
@@ -185,8 +147,6 @@ fn sysfs_bus_id(nvml: &str) -> Option<String> {
     Some(format!("{domain:04x}:{}", rest.to_ascii_lowercase()))
 }
 
-/// Memory process `pid` holds on each NVIDIA GPU. Empty when NVML itself is
-/// unavailable; a GPU NVML lists but can't read is present, as unknown.
 #[cfg(feature = "nvidia")]
 pub(crate) fn process_gpu_memory(pid: u32) -> Vec<GpuMemoryUse> {
     let Some(nvml) = nvml() else {
@@ -278,10 +238,8 @@ mod tests {
 
     #[test]
     fn unavailable_figure_is_unknown_not_zero() {
-        // What every process looks like under WDDM.
         let lists = [Some(vec![entry(1, None)]), Some(vec![entry(1, None)])];
         assert_eq!(listed_memory(1, &lists), None);
-        // A figure from either list is the process's whole usage.
         let lists = [Some(vec![entry(1, None)]), Some(vec![entry(1, Some(5))])];
         assert_eq!(listed_memory(1, &lists), Some(5));
     }

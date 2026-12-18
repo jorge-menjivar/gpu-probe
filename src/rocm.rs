@@ -1,34 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `ROCm` userspace detection.
-//!
-//! Unlike the rest of this crate, `ROCm` has no driver-side version to read: KFD
-//! sysfs exposes a topology generation counter and nothing else, and `amdgpu`
-//! declares no `MODULE_VERSION`. The release version lives in the userspace
-//! install instead, in a plain text file the `rocm-core` package writes:
-//!
-//! ```text
-//! /opt/rocm/.info/version   →   6.2.4-123
-//! ```
-//!
-//! So this is a filesystem probe, not a library call — nothing links, and a
-//! host without `ROCm` simply reports `None`. `ROCM_PATH` is honoured first,
-//! which is how side-by-side installs (`/opt/rocm-6.2.4`) are selected.
-//!
-//! Note what this does *not* mean: `ROCm` being absent says nothing about
-//! whether the GPU works for compute. The kernel side is independent, and is
-//! what [`crate::GpuInfo::gfx_target`] reports.
+//! `ROCm` detection, from the version file its `rocm-core` package writes
+//! (`/opt/rocm/.info/version`). The kernel driver publishes no release version,
+//! and works without `ROCm` installed.
 
 use crate::{RocmHost, RocmVersion};
 use std::path::{Path, PathBuf};
 
-/// Conventional install prefix, used when `ROCM_PATH` is unset.
 const DEFAULT_ROOT: &str = "/opt/rocm";
 
-/// Path of the version file relative to an install root.
 const VERSION_FILE: &str = ".info/version";
 
-/// Parse a `.info/version` file: `major.minor.patch`, followed by a build
-/// suffix the shared parser ignores (`6.2.4-123` → `6.2.4`).
 fn parse_version(content: &str) -> Option<RocmVersion> {
     let (major, minor, patch) = crate::parse_dotted_version(content)?;
     Some(RocmVersion {
@@ -38,18 +19,14 @@ fn parse_version(content: &str) -> Option<RocmVersion> {
     })
 }
 
-/// Read the `ROCm` version from one install root, if it holds one.
 fn version_at(root: &Path) -> Option<RocmVersion> {
     std::fs::read_to_string(root.join(VERSION_FILE))
         .ok()
         .and_then(|content| parse_version(&content))
 }
 
-/// Install roots to try, most specific first.
 fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    // An explicit `ROCM_PATH` wins: it is how a side-by-side install is picked,
-    // so honouring `/opt/rocm` over it would report the wrong version.
     if let Some(path) = std::env::var_os("ROCM_PATH") {
         roots.push(PathBuf::from(path));
     }
@@ -68,7 +45,6 @@ mod tests {
 
     #[test]
     fn parses_release_with_build_suffix() {
-        // The exact form `rocm-core` writes.
         assert_eq!(
             parse_version("6.2.4-123\n"),
             Some(RocmVersion::new(6, 2, 4))
@@ -123,7 +99,6 @@ mod tests {
 
     #[test]
     fn host_lookup_never_panics() {
-        // Environment-dependent: most hosts have no ROCm at all.
         if let Some(rocm) = host() {
             assert!(rocm.version.major > 0);
         }

@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One process's GPU memory on Windows, for any vendor's GPU.
-//!
-//! Windows manages GPU memory itself under WDDM, the normal display driver
-//! model, which is why NVML can't report it there. The figures come from the
-//! `GPU Process Memory` performance counters, the source Task Manager uses, and
-//! the list of GPUs from the kernel's display adapters (`D3DKMT*`, declared in
-//! the SDK's `d3dkmthk.h`). Neither needs administrator rights, or a process to
-//! be your own.
+//! One process's GPU memory on Windows, for any vendor's GPU, from the `GPU
+//! Process Memory` counters Task Manager uses. NVML can't report it under WDDM,
+//! the normal driver model.
 
 use crate::GpuMemoryUse;
 
-/// A counter instance's name and value, `None` when the value isn't valid.
-#[allow(dead_code)] // used on Windows + in tests; unused on other targets
+#[allow(dead_code)]
 type Instance = (String, Option<u64>);
 
 /// Parse a counter instance, `pid_9212_luid_0x00000000_0x000071a4_phys_0`, into
 /// its process ID and adapter LUID.
-#[allow(dead_code)] // used on Windows + in tests; unused on other targets
+#[allow(dead_code)]
 fn parse_instance(name: &str) -> Option<(u32, u64)> {
     let (pid, rest) = name.strip_prefix("pid_")?.split_once("_luid_0x")?;
     let (high, rest) = rest.split_once("_0x")?;
@@ -25,12 +19,10 @@ fn parse_instance(name: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, half(high)? << 32 | half(low)?))
 }
 
-/// What one process holds on one adapter, out of every counter instance.
-///
-/// The counters list only processes that have opened an adapter, so a missing
-/// process is a real `Some(0)`. No instances at all means the counters aren't
-/// working, since the system itself always has one.
-#[allow(dead_code)] // used on Windows + in tests; unused on other targets
+/// A missing process is a real `Some(0)`: the counters list only processes that
+/// opened an adapter. No instances at all means the counters aren't working,
+/// since the system always has one.
+#[allow(dead_code)]
 fn instance_bytes(instances: &[Instance], pid: u32, luid: u64) -> Option<u64> {
     if instances.is_empty() {
         return None;
@@ -43,11 +35,9 @@ fn instance_bytes(instances: &[Instance], pid: u32, luid: u64) -> Option<u64> {
         })
 }
 
-/// Add what Windows reports to the GPUs NVML already listed, matching them by
-/// PCI address. Windows' figure wins where both have one, since it is the one
-/// managing the memory. A GPU NVML lists alone (under the TCC driver model,
-/// which Windows doesn't manage) keeps NVML's.
-#[allow(dead_code)] // used on Windows + in tests; unused on other targets
+/// Windows' figure wins where both have one, since Windows manages the memory.
+/// A GPU only NVML lists (TCC) keeps NVML's.
+#[allow(dead_code)]
 fn merge(mut gpus: Vec<GpuMemoryUse>, adapters: Vec<GpuMemoryUse>) -> Vec<GpuMemoryUse> {
     for adapter in adapters {
         let listed = gpus
@@ -95,7 +85,6 @@ mod sys {
     pub const ADAPTER_TYPE: u32 = 15;
     pub const DEVICE_IDS: u32 = 31;
 
-    /// `D3DKMT_ADAPTERTYPE` bits.
     pub const RENDER_SUPPORTED: u32 = 1;
     pub const SOFTWARE_DEVICE: u32 = 1 << 2;
 
@@ -144,7 +133,6 @@ mod sys {
     }
 }
 
-/// An open display adapter, closed on drop.
 #[cfg(windows)]
 struct Adapter(sys::AdapterInfo);
 
@@ -159,8 +147,6 @@ impl Drop for Adapter {
 #[cfg(windows)]
 impl Adapter {
     fn all() -> Vec<Self> {
-        // More than any machine has. Passing a buffer up front avoids a second
-        // call, and the race of an adapter appearing in between.
         let mut infos = [sys::AdapterInfo::default(); 64];
         let mut request = sys::EnumAdapters2 {
             count: 64,
@@ -177,7 +163,6 @@ impl Adapter {
             .collect()
     }
 
-    /// Run one adapter query that fills an array of plain integers.
     fn query<T: Copy + Default, const N: usize>(
         &self,
         kind: u32,
@@ -199,8 +184,6 @@ impl Adapter {
         u64::from(self.0.luid_high) << 32 | u64::from(self.0.luid_low)
     }
 
-    /// A real GPU, as opposed to the software renderer every Windows has or a
-    /// display-only device.
     fn is_gpu(&self) -> bool {
         self.query(sys::ADAPTER_TYPE, [0u32; 1])
             .is_some_and(|[kind]| {
@@ -235,15 +218,12 @@ impl Adapter {
             .then(|| format!("0000:{bus:02x}:{device:02x}.{function}"))
     }
 
-    /// Dedicated video memory, in bytes.
     fn dedicated(&self) -> Option<u64> {
         self.query(sys::SEGMENT_SIZE, [0u64; 3])
             .map(|[video, _, _]| video)
     }
 }
 
-/// Read every instance of some `GPU Process Memory` counters. `None` when the
-/// counters are unavailable.
 #[cfg(windows)]
 fn counters<const N: usize>(names: [&str; N]) -> Option<[Vec<Instance>; N]> {
     struct Query(*mut std::ffi::c_void);
@@ -280,7 +260,6 @@ fn counters<const N: usize>(names: [&str; N]) -> Option<[Vec<Instance>; N]> {
     Some(results)
 }
 
-/// Read one collected counter's instances.
 #[cfg(windows)]
 fn counter_instances(counter: *mut std::ffi::c_void) -> Option<Vec<Instance>> {
     let (mut size, mut count) = (0, 0);
@@ -340,13 +319,8 @@ fn counter_instances(counter: *mut std::ffi::c_void) -> Option<Vec<Instance>> {
         .collect()
 }
 
-/// Fill in what Windows knows about process `pid`: the GPUs NVML doesn't cover,
-/// and the figure for those it lists without one.
-///
-/// "Local" memory is a dedicated card's own VRAM, and on an integrated GPU the
-/// system memory it works from. A part with a small carveout can also keep
-/// buffers outside it, so those count too, by the same rule `detect()` uses for
-/// AMD APUs on Linux.
+/// A part with a small carveout can also keep buffers outside it, so those
+/// count too. `detect()` uses the same rule for AMD APUs on Linux.
 #[cfg(windows)]
 pub(crate) fn process_gpu_memory(pid: u32, listed: Vec<GpuMemoryUse>) -> Vec<GpuMemoryUse> {
     let adapters: Vec<Adapter> = Adapter::all().into_iter().filter(Adapter::is_gpu).collect();
@@ -420,7 +394,6 @@ mod tests {
         ];
         assert_eq!(instance_bytes(&instances, 10, 1), Some(120));
         assert_eq!(instance_bytes(&instances, 10, 2), Some(7));
-        // Process 1 must not match the instances of 10 and 11.
         assert_eq!(instance_bytes(&instances, 1, 1), Some(0), "uses none");
     }
 
@@ -469,7 +442,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn counters_answer_for_this_machine() {
-        // The system process always holds an instance, GPU or not.
         let [local] = counters(["Local Usage"]).expect("every Windows has these counters");
         assert!(local.iter().any(|(name, _)| parse_instance(name).is_some()));
         assert!(counters(["No Such Counter"]).is_none());
