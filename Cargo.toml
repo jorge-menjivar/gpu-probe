@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
     name = "gpu-probe"
-    version = "0.1.1"
+    version = "0.1.2"
     edition = "2024"
     authors = ["Jorge Menjivar <jorge@menjivar.ai>"]
     license = "Apache-2.0"
@@ -10,6 +10,7 @@
     description = "Cross-platform GPU memory (VRAM) detection with no vendor SDKs — uses NVML, Linux DRM sysfs (AMD/Intel), and macOS system_profiler/sysctl."
     keywords = ["amd", "gpu", "intel", "nvidia", "vram"]
     categories = ["hardware-support"]
+    exclude = ["/.github", "/justfile", "/tombi.toml"]
 
 [dependencies]
     nvml-wrapper = { version = "0.13", optional = true }
