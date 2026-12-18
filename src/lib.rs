@@ -703,12 +703,15 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
 /// Ordinary memory (RAM) process `pid` is using right now, in bytes, with its
 /// GPU memory left out.
 ///
-/// `None` means this system can't say, and is never reported as 0. Only Linux
-/// answers and macOS answer so far: on Linux the private memory in
-/// `/proc/<pid>/status`, on macOS the footprint Activity Monitor shows, less its
-/// graphics part. Both include memory swapped out or compressed. Program code
-/// and mapped files are not counted, since the kernel can drop them and read
-/// them back. Needs no GPU.
+/// `None` means this system can't say, and is never reported as 0. Needs no
+/// GPU. Program code and mapped files are not counted, since the system can drop
+/// them and read them back.
+///
+/// | system | what is counted |
+/// |:-------|:----------------|
+/// | Linux | private memory, in RAM or swapped out |
+/// | macOS | the footprint Activity Monitor shows, less its graphics part; another user's process is unknown |
+/// | Windows | the private working set Task Manager shows, which leaves out memory that has been paged out; unknown before Windows 10 22H2 |
 ///
 /// # RAM, GPU memory, or both
 ///

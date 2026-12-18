@@ -112,9 +112,9 @@ hardware yet.
 ### RAM used by one process
 
 `process_ram(pid)` reads the same process's ordinary memory, without its GPU
-memory. It needs no GPU, and returns `None` where the system can't say. Linux and
-macOS answer so far. On Apple Silicon, the two calls add up to the "Memory"
-figure in Activity Monitor.
+memory. It needs no GPU, and returns `None` where the system can't say. On
+Windows it is the "Memory" figure in Task Manager. On Apple Silicon, the two
+calls add up to the "Memory" figure in Activity Monitor.
 
 The two calls are separate so you can ask for just one, but each is half of the
 picture:
