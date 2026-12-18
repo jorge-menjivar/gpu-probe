@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One process's ordinary memory, from `/proc/<pid>/status` on Linux. The
-//! counterpart of the GPU figure, and deliberately free of it: see
+//! One process's ordinary memory, from `/proc/<pid>/status` on Linux and
+//! the process's footprint on macOS. The counterpart of the GPU figure, and deliberately free of it: see
 //! [`process_ram`](crate::process_ram) for how the two relate.
 
 /// Private memory in a `/proc/<pid>/status` file: anonymous pages in RAM plus
@@ -33,7 +33,13 @@ pub(crate) fn process_ram(pid: u32) -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The footprint less its graphics part, so the two calls never overlap.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_ram(pid: u32) -> Option<u64> {
+    crate::darwin::task_memory(pid).map(|memory| memory.ram)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn process_ram(_pid: u32) -> Option<u64> {
     None
 }

@@ -34,6 +34,7 @@
 //! }
 //! ```
 
+mod darwin;
 mod drm;
 mod fdinfo;
 mod intel;
@@ -620,7 +621,7 @@ pub fn detect() -> Vec<GpuInfo> {
 #[non_exhaustive]
 pub struct ProcessGpuMemory {
     /// One entry per GPU this crate can see, including the GPUs the process
-    /// doesn't use. Empty when it can see none, as on macOS.
+    /// doesn't use. Empty when it can see none, as on an Intel Mac.
     pub gpus: Vec<GpuMemoryUse>,
 }
 
@@ -666,7 +667,8 @@ pub struct GpuMemoryUse {
 /// | NVIDIA | NVML's process lists | NVML gives no figure: always on Windows under WDDM, the usual driver mode |
 /// | AMD, Intel on Linux | `/proc/<pid>/fdinfo` | the process belongs to another user, or the kernel lacks the memory keys |
 /// | AMD, Intel on Windows | none | always; the GPU isn't listed |
-/// | macOS | none | always; no GPU is listed |
+/// | Apple Silicon | the kernel's graphics accounting | the process belongs to another user |
+/// | Intel Mac | none | always; no GPU is listed |
 ///
 /// A single reading: nothing is started, cached or watched, and it is cheap
 /// enough to call every few seconds. It shares [`detect`]'s one NVML handle.
@@ -694,6 +696,7 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
     let mut gpus = nvidia::process_gpu_memory(pid);
     let nvml_answered = !gpus.is_empty();
     gpus.extend(drm::process_gpu_memory(pid, nvml_answered));
+    gpus.extend(darwin::process_gpu_memory(pid));
     ProcessGpuMemory { gpus }
 }
 
@@ -701,9 +704,11 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
 /// GPU memory left out.
 ///
 /// `None` means this system can't say, and is never reported as 0. Only Linux
-/// answers so far, from `/proc/<pid>/status`: the process's private memory, in
-/// RAM or swapped out. Program code and mapped files are not counted, since the
-/// kernel can drop them and read them back. Needs no GPU.
+/// answers and macOS answer so far: on Linux the private memory in
+/// `/proc/<pid>/status`, on macOS the footprint Activity Monitor shows, less its
+/// graphics part. Both include memory swapped out or compressed. Program code
+/// and mapped files are not counted, since the kernel can drop them and read
+/// them back. Needs no GPU.
 ///
 /// # RAM, GPU memory, or both
 ///
@@ -727,7 +732,8 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
 ///
 /// Treat the sum as close rather than exact. The two are read moments apart,
 /// and RAM that a program lends to the GPU instead of copying can be in both.
-/// A model file that is mapped rather than read in is in neither.
+/// A model file that is mapped rather than read in can be in neither, even when
+/// the GPU reads straight from it.
 #[must_use]
 pub fn process_ram(pid: u32) -> Option<u64> {
     ram::process_ram(pid)

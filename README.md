@@ -100,19 +100,21 @@ for gpu in &memory.gpus {
 | NVIDIA, Windows | NVML process lists | unknown in the usual WDDM driver mode, where NVML gives no figure |
 | AMD and Intel, Linux | `/proc/<pid>/fdinfo` | bytes for your own processes; unknown for another user's, or on a kernel without the DRM memory keys |
 | AMD and Intel, Windows | — | unknown |
-| macOS | — | unknown |
+| Apple Silicon | the kernel's graphics accounting | bytes for your own processes; unknown for another user's |
+| Intel Mac | — | unknown |
 
 It is one reading, with no timer or background thread, and is cheap enough to
-call every few seconds. Child processes are not included. The AMD path
-is verified on an integrated GPU (BC-250). A dedicated AMD card and the Intel
+call every few seconds. Child processes are not included. Apple Silicon
+is verified on an M2 and the AMD path on an integrated GPU (BC-250). A dedicated AMD card and the Intel
 path follow the kernel's documented format but have not been run on real
 hardware yet.
 
 ### RAM used by one process
 
 `process_ram(pid)` reads the same process's ordinary memory, without its GPU
-memory. It needs no GPU, and returns `None` where the system can't say. Only
-Linux answers so far.
+memory. It needs no GPU, and returns `None` where the system can't say. Linux and
+macOS answer so far. On Apple Silicon, the two calls add up to the "Memory"
+figure in Activity Monitor.
 
 The two calls are separate so you can ask for just one, but each is half of the
 picture:
@@ -133,7 +135,8 @@ let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
 
 The sum is close rather than exact: the two are read moments apart, RAM a
 program lends to the GPU without copying can be in both, and a model file that
-is mapped rather than read in is in neither.
+is mapped rather than read in can be in neither, even when the GPU reads straight
+from it.
 
 Try both on running processes: `cargo run --example process -- <pid>...`
 

@@ -71,7 +71,7 @@ fn process_gpu_memory_distinguishes_none_from_unknown() {
 #[test]
 fn process_ram_answers_without_a_gpu() {
     let own = gpu_probe::process_ram(std::process::id());
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(own.is_some_and(|bytes| bytes > 0), "{own:?}");
         // Above the kernel's highest possible process ID.
         assert_eq!(gpu_probe::process_ram(u32::MAX), Some(0), "not running");
