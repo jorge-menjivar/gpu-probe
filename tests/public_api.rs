@@ -50,7 +50,7 @@ fn detected_gpus_satisfy_invariants() {
             assert!(used <= gpu.total_bytes, "used cannot exceed total");
         }
         // The Display impl must not panic for any detected GPU.
-        assert!(!gpu.to_string().is_empty());
+        assert_ne!(gpu.to_string(), "");
     }
 }
 
@@ -130,7 +130,7 @@ fn arch_target_matches_its_vendor() {
         }
         // Whatever it is, it must render as something a toolchain accepts.
         if let Some(target) = gpu.arch_target {
-            assert!(!target.to_string().is_empty());
+            assert_ne!(target.to_string(), "");
         }
     }
 }
@@ -185,7 +185,7 @@ fn vulkan_host_is_publicly_usable() {
             "every ICD advertises at least Vulkan 1.0",
         );
         // The version is what a caller gates a build on, so it must render.
-        assert!(!vulkan.api_version.to_string().is_empty());
+        assert_ne!(vulkan.api_version.to_string(), "");
         assert_eq!(
             gpu_probe::vulkan_host(),
             Some(vulkan),

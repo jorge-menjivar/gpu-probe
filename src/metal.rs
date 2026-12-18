@@ -168,8 +168,9 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_system_profiler(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |o| {
+            parse_system_profiler(&String::from_utf8_lossy(&o.stdout))
+        });
 
     // Apple Silicon reports no VRAM line — backfill from physical memory, and
     // with it the unified pool's usage. A zero total is what marks a GPU as
@@ -347,9 +348,12 @@ mod tests {
 
     #[test]
     fn empty_output_yields_no_gpus() {
-        assert!(parse_system_profiler("").is_empty());
+        assert_eq!(parse_system_profiler(""), []);
         // Lines before any "Chipset Model:" have no GPU to attach to.
-        assert!(parse_system_profiler("Graphics/Displays:\n      VRAM (Total): 8 GB\n").is_empty());
+        assert_eq!(
+            parse_system_profiler("Graphics/Displays:\n      VRAM (Total): 8 GB\n"),
+            []
+        );
     }
 
     #[test]

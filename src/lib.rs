@@ -950,7 +950,7 @@ mod tests {
         // Environment-dependent (may be empty on headless CI); exercise the
         // full path plus the Display impl without asserting a GPU exists.
         for gpu in detect() {
-            assert!(!gpu.name.is_empty());
+            assert_ne!(gpu.name, "");
             let _ = gpu.to_string();
         }
     }
@@ -1125,7 +1125,7 @@ mod tests {
     fn detect_results_have_consistent_memory_fields() {
         // Environment-dependent; asserts invariants only for whatever is present.
         for gpu in detect() {
-            assert!(!gpu.name.is_empty());
+            assert_ne!(gpu.name, "");
             if let Some(free) = gpu.free_bytes {
                 assert!(free <= gpu.total_bytes, "free must not exceed total");
             }
