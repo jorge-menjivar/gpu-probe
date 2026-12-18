@@ -55,6 +55,20 @@ fn detected_gpus_satisfy_invariants() {
 }
 
 #[test]
+fn process_memory_distinguishes_none_from_unknown() {
+    // This test process opens no GPU, so wherever the system can say, the
+    // answer is 0; where it can't, it must be `None`. Nothing else is right.
+    let memory = gpu_probe::process_memory(std::process::id());
+    for gpu in &memory.gpus {
+        assert!(!gpu.name.is_empty(), "every GPU must have a name");
+        assert!(matches!(gpu.used_bytes, Some(0) | None), "{gpu:?}");
+    }
+    if memory.gpus.is_empty() {
+        assert_eq!(memory.total_bytes(), None, "no visible GPU is not 0");
+    }
+}
+
+#[test]
 fn gfx_target_is_publicly_usable() {
     // `GfxTarget` is part of the public API and `Copy`/`Ord`/`Display`.
     let target = gpu_probe::GfxTarget::new(10, 1, 3);

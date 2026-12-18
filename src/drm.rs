@@ -138,6 +138,35 @@ fn system_memory() -> Option<u64> {
         .and_then(|s| parse_meminfo_total(&s))
 }
 
+/// The KFD node behind a card, for AMD; other vendors have none. `nodes` caches
+/// the KFD tree across the cards of one scan.
+#[cfg(target_os = "linux")]
+fn compute_node(
+    vendor: crate::Vendor,
+    device: &std::path::Path,
+    nodes: &mut Option<Vec<crate::kfd::ComputeNode>>,
+) -> Option<crate::kfd::ComputeNode> {
+    if vendor != crate::Vendor::Amd {
+        return None;
+    }
+    let minor = render_minor(device)?;
+    nodes
+        .get_or_insert_with(crate::kfd::nodes)
+        .iter()
+        .find(|node| node.render_minor == minor)
+        .cloned()
+}
+
+/// Display name for a card: its ASIC codename when KFD has one, otherwise the
+/// DRM node it sits on.
+#[cfg(target_os = "linux")]
+fn card_name(vendor: crate::Vendor, card: &str, node: Option<&crate::kfd::ComputeNode>) -> String {
+    node.and_then(|node| node.name.as_ref()).map_or_else(
+        || format!("{vendor} GPU ({card})"),
+        |asic| format!("{vendor} {asic}"),
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn detect() -> Vec<crate::GpuInfo> {
     use crate::GpuInfo;
@@ -167,18 +196,8 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
 
         // AMD cards carry a `gfx` target and an ASIC codename in KFD sysfs; the
         // codename is a better name than the `card1` node path.
-        let node = if vendor == crate::Vendor::Amd {
-            let nodes = compute.get_or_insert_with(crate::kfd::nodes);
-            render_minor(&device)
-                .and_then(|minor| nodes.iter().find(|n| n.render_minor == minor))
-                .cloned()
-        } else {
-            None
-        };
-        let name = node.as_ref().and_then(|n| n.name.clone()).map_or_else(
-            || format!("{vendor} GPU ({card})"),
-            |asic| format!("{vendor} {asic}"),
-        );
+        let node = compute_node(vendor, &device, &mut compute);
+        let name = card_name(vendor, &card, node.as_ref());
         let arch_target = match vendor {
             crate::Vendor::Amd => node.map(|n| crate::ArchTarget::Gfx(n.gfx_target)),
             // Intel publishes no architecture anywhere readable, so it comes
@@ -230,6 +249,117 @@ pub(crate) fn detect() -> Vec<crate::GpuInfo> {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn detect() -> Vec<crate::GpuInfo> {
+    Vec::new()
+}
+
+/// Which memory regions count as this card's GPU memory, mirroring
+/// [`fold_gtt`]. `None` for an AMD card that doesn't publish its VRAM size,
+/// since an APU then can't be told from a dedicated card.
+#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+fn pools(
+    vendor: crate::Vendor,
+    vram_total: Option<u64>,
+    gtt_total: Option<u64>,
+) -> Option<crate::fdinfo::Pools> {
+    use crate::fdinfo::Pools;
+    match vendor {
+        crate::Vendor::Amd if vram_total? <= INTEGRATED_VRAM_MAX && gtt_total.is_some() => {
+            Some(Pools::AmdVramAndGtt)
+        }
+        crate::Vendor::Amd => Some(Pools::AmdVram),
+        crate::Vendor::Intel => Some(Pools::Intel),
+        _ => None,
+    }
+}
+
+/// Every DRM node belonging to a card: `card1`, `renderD128`.
+#[cfg(target_os = "linux")]
+fn card_nodes(device: &std::path::Path) -> Option<Vec<String>> {
+    Some(
+        std::fs::read_dir(device.join("drm"))
+            .ok()?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+/// Memory process `pid` holds on each AMD and Intel card.
+///
+/// An NVIDIA card is listed only when NVML did not answer (`nvml_answered`
+/// false), and then as unknown: leaving it out would let the other cards' total
+/// pass for the whole machine's.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_memory(pid: u32, nvml_answered: bool) -> Vec<crate::GpuProcessMemory> {
+    use crate::{GpuProcessMemory, Vendor};
+
+    let mut gpus = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return gpus;
+    };
+    let mut compute: Option<Vec<crate::kfd::ComputeNode>> = None;
+    // Read on the first AMD or Intel card, so an NVIDIA-only host never walks
+    // the process's descriptors.
+    let mut open: Option<Option<Vec<crate::fdinfo::OpenNode>>> = None;
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let card = file_name.to_string_lossy();
+        if !is_card_dir(&card) {
+            continue;
+        }
+        let device = entry.path().join("device");
+        let Ok(vendor_id) = std::fs::read_to_string(device.join("vendor")) else {
+            continue;
+        };
+        let pci_bus_id = std::fs::canonicalize(&device)
+            .ok()
+            .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
+
+        let Some(vendor) = sysfs_vendor(&vendor_id) else {
+            if !nvml_answered && vendor_id.trim().eq_ignore_ascii_case("0x10de") {
+                gpus.push(GpuProcessMemory {
+                    name: card_name(Vendor::Nvidia, &card, None),
+                    vendor: Vendor::Nvidia,
+                    pci_bus_id,
+                    used_bytes: None,
+                });
+            }
+            continue;
+        };
+
+        let used_bytes = open
+            .get_or_insert_with(|| {
+                crate::fdinfo::open_nodes(&std::path::Path::new("/proc").join(pid.to_string()))
+            })
+            .as_ref()
+            .and_then(|open| {
+                let nodes = card_nodes(&device)?;
+                let fdinfos: Vec<&str> = open
+                    .iter()
+                    .filter(|open| nodes.contains(&open.node))
+                    .map(|open| open.fdinfo.as_str())
+                    .collect();
+                let pools = pools(
+                    vendor,
+                    read_bytes(&device, "mem_info_vram_total"),
+                    read_bytes(&device, "mem_info_gtt_total"),
+                )?;
+                crate::fdinfo::resident(&fdinfos, pools)
+            });
+        let node = compute_node(vendor, &device, &mut compute);
+        gpus.push(GpuProcessMemory {
+            name: card_name(vendor, &card, node.as_ref()),
+            vendor,
+            pci_bus_id,
+            used_bytes,
+        });
+    }
+    gpus
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_memory(_pid: u32, _nvml_answered: bool) -> Vec<crate::GpuProcessMemory> {
     Vec::new()
 }
 
@@ -335,6 +465,22 @@ mod tests {
         );
         let (over, _) = fold_gtt(INTEGRATED_VRAM_MAX + 1, None, Some(1024), None);
         assert_eq!(over, INTEGRATED_VRAM_MAX + 1, "just over is dedicated VRAM");
+    }
+
+    #[test]
+    fn process_pools_match_what_detect_counts() {
+        use crate::fdinfo::Pools;
+        let (carveout, gtt) = (Some(536_870_912), Some(15_032_385_536));
+        let vram = Some(25_757_220_864);
+        assert_eq!(
+            pools(Vendor::Amd, carveout, gtt),
+            Some(Pools::AmdVramAndGtt)
+        );
+        assert_eq!(pools(Vendor::Amd, vram, gtt), Some(Pools::AmdVram));
+        assert_eq!(pools(Vendor::Amd, carveout, None), Some(Pools::AmdVram));
+        assert_eq!(pools(Vendor::Amd, None, gtt), None, "APU or not is unknown");
+        assert_eq!(pools(Vendor::Intel, None, None), Some(Pools::Intel));
+        assert_eq!(pools(Vendor::Nvidia, vram, gtt), None);
     }
 
     #[test]

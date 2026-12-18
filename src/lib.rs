@@ -21,6 +21,9 @@
 //! [`oneapi_host`] for the Intel `oneAPI` install, and [`vulkan_host`] for the
 //! Vulkan runtime.
 //!
+//! [`process_memory`] answers a narrower question: how much GPU memory one
+//! process is using right now.
+//!
 //! Detection is best-effort: [`detect`] returns an empty `Vec` when no GPU is
 //! found or the platform is unsupported — never an error.
 //!
@@ -31,6 +34,7 @@
 //! ```
 
 mod drm;
+mod fdinfo;
 mod intel;
 mod kfd;
 mod metal;
@@ -609,6 +613,84 @@ pub fn detect() -> Vec<GpuInfo> {
     gpus
 }
 
+/// GPU memory one process is using, as returned by [`process_memory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProcessMemory {
+    /// One entry per GPU this crate can see, including the GPUs the process
+    /// doesn't use. Empty when it can see none, as on macOS.
+    pub gpus: Vec<GpuProcessMemory>,
+}
+
+impl ProcessMemory {
+    /// Memory used across every GPU, or `None` when any part of it is unknown.
+    ///
+    /// Prefer this to adding up [`gpus`](Self::gpus) by hand: an empty list sums
+    /// to 0, but means "can't say" and is `None` here.
+    #[must_use]
+    pub fn total_bytes(&self) -> Option<u64> {
+        if self.gpus.is_empty() {
+            return None;
+        }
+        self.gpus.iter().try_fold(0, |total: u64, gpu| {
+            Some(total.saturating_add(gpu.used_bytes?))
+        })
+    }
+}
+
+/// One process's memory on one GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GpuProcessMemory {
+    /// The GPU's name, as [`GpuInfo::name`] reports it. Two identical cards
+    /// share a name; [`pci_bus_id`](Self::pci_bus_id) tells them apart.
+    pub name: String,
+    /// Hardware vendor.
+    pub vendor: Vendor,
+    /// The GPU's PCI address as Linux writes it, e.g. `0000:0a:00.0`.
+    pub pci_bus_id: Option<String>,
+    /// Memory the process holds on this GPU, in bytes. `Some(0)` means it holds
+    /// none; `None` means this system can't say, and is never reported as 0.
+    ///
+    /// Counts the same memory as [`GpuInfo::used_bytes`]: VRAM on a dedicated
+    /// card, and on an integrated GPU the shared memory its buffers live in.
+    pub used_bytes: Option<u64>,
+}
+
+/// GPU memory process `pid` is using right now, per GPU.
+///
+/// | system | source | unknown (`None`) when |
+/// |:-------|:-------|:----------------------|
+/// | NVIDIA | NVML's process lists | NVML gives no figure: always on Windows under WDDM, the usual driver mode |
+/// | AMD, Intel on Linux | `/proc/<pid>/fdinfo` | the process belongs to another user, or the kernel lacks the memory keys |
+/// | AMD, Intel on Windows | none | always; the GPU isn't listed |
+/// | macOS | none | always; no GPU is listed |
+///
+/// A single reading: nothing is started, cached or watched, and it is cheap
+/// enough to call every few seconds. It shares [`detect`]'s one NVML handle.
+///
+/// A `pid` that isn't running uses nothing, so it reads as 0 rather than
+/// unknown. Only `pid` itself is counted, not its children.
+///
+/// ```no_run
+/// let memory = gpu_probe::process_memory(std::process::id());
+/// match memory.total_bytes() {
+///     Some(0) => println!("not using the GPU"),
+///     Some(bytes) => println!("using {bytes} bytes"),
+///     None => println!("this system can't say"),
+/// }
+/// for gpu in &memory.gpus {
+///     println!("{}: {:?}", gpu.name, gpu.used_bytes);
+/// }
+/// ```
+#[must_use]
+pub fn process_memory(pid: u32) -> ProcessMemory {
+    let mut gpus = nvidia::process_memory(pid);
+    let nvml_answered = !gpus.is_empty();
+    gpus.extend(drm::process_memory(pid, nvml_answered));
+    ProcessMemory { gpus }
+}
+
 /// Host-wide CUDA properties, or `None` when NVML is unavailable — no NVIDIA
 /// driver, the `nvidia` feature disabled, no device, or a driver reporting
 /// values that aren't usable.
@@ -788,6 +870,21 @@ mod tests {
                 api_version: VulkanVersion::new(1, 2, 0)
             }
         );
+    }
+
+    #[test]
+    fn process_total_is_unknown_unless_every_gpu_answers() {
+        let on = |used_bytes| GpuProcessMemory {
+            name: "Test GPU".to_string(),
+            vendor: Vendor::Nvidia,
+            pci_bus_id: None,
+            used_bytes,
+        };
+        let total = |gpus| ProcessMemory { gpus }.total_bytes();
+        assert_eq!(total(vec![on(Some(7)), on(Some(5))]), Some(12));
+        assert_eq!(total(vec![on(Some(0))]), Some(0), "uses none");
+        assert_eq!(total(vec![on(Some(7)), on(None)]), None);
+        assert_eq!(total(Vec::new()), None, "no visible GPU is not 0");
     }
 
     #[test]

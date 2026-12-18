@@ -54,6 +54,10 @@ fn probing_does_not_leak_file_descriptors() {
     assert_flat("cuda_host()", || {
         let _ = gpu_probe::cuda_host();
     });
+    // `process_memory()` is meant for a timer, and walks `/proc` on top of NVML.
+    assert_flat("process_memory()", || {
+        let _ = gpu_probe::process_memory(std::process::id());
+    });
     // `vulkan_host()` opens a directory and a file per manifest on every call,
     // which is the same shape of mistake in a different probe: a caller
     // polling it on a timer must not accumulate descriptors either.

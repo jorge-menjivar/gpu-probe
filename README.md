@@ -72,6 +72,43 @@ let emptiest = gpu_probe::detect()
 
 Or run the bundled example: `cargo run --example detect`.
 
+### Memory used by one process
+
+`process_memory(pid)` reads how much GPU memory a process is using right now, on
+each GPU:
+
+```rust
+let memory = gpu_probe::process_memory(pid);
+
+match memory.total_bytes() {
+    Some(0) => println!("not using the GPU"),
+    Some(bytes) => println!("using {bytes} bytes"),
+    None => println!("this system can't say"),
+}
+
+for gpu in &memory.gpus {
+    // `pci_bus_id` tells two identical cards apart.
+    println!("{} {:?}: {:?}", gpu.name, gpu.pci_bus_id, gpu.used_bytes);
+}
+```
+
+`None` is never reported as 0. What each system can answer:
+
+| system | source | answer |
+|:-------|:-------|:-------|
+| NVIDIA, Linux | NVML process lists | bytes |
+| NVIDIA, Windows | NVML process lists | unknown in the usual WDDM driver mode, where NVML gives no figure |
+| AMD and Intel, Linux | `/proc/<pid>/fdinfo` | bytes for your own processes; unknown for another user's, or on a kernel without the DRM memory keys |
+| AMD and Intel, Windows | — | unknown |
+| macOS | — | unknown |
+
+It is one reading, with no timer or background thread, and is cheap enough to
+call every few seconds. Child processes are not included. The AMD and Intel
+paths follow the kernel's documented format but have not been run on real
+hardware yet.
+
+Try it on running processes: `cargo run --example process -- <pid>...`
+
 ### Architecture targets
 
 Which prebuilt artifact a GPU can run is reported per device, as one field
