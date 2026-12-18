@@ -103,8 +103,9 @@ for gpu in &memory.gpus {
 | macOS | — | unknown |
 
 It is one reading, with no timer or background thread, and is cheap enough to
-call every few seconds. Child processes are not included. The AMD and Intel
-paths follow the kernel's documented format but have not been run on real
+call every few seconds. Child processes are not included. The AMD path
+is verified on an integrated GPU (BC-250). A dedicated AMD card and the Intel
+path follow the kernel's documented format but have not been run on real
 hardware yet.
 
 ### RAM used by one process
