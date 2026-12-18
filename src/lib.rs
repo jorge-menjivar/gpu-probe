@@ -45,6 +45,7 @@ mod oneapi;
 mod ram;
 mod rocm;
 mod vulkan;
+mod wddm;
 
 /// GPU hardware vendor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -664,14 +665,15 @@ pub struct GpuMemoryUse {
 ///
 /// | system | source | unknown (`None`) when |
 /// |:-------|:-------|:----------------------|
-/// | NVIDIA | NVML's process lists | NVML gives no figure: always on Windows under WDDM, the usual driver mode |
+/// | NVIDIA on Linux | NVML's process lists | NVML gives no figure |
+/// | Windows, any GPU | Windows' `GPU Process Memory` counters; NVML for a card Windows doesn't manage (TCC) | the counters aren't working |
 /// | AMD, Intel on Linux | `/proc/<pid>/fdinfo` | the process belongs to another user, or the kernel lacks the memory keys |
-/// | AMD, Intel on Windows | none | always; the GPU isn't listed |
 /// | Apple Silicon | the kernel's graphics accounting | the process belongs to another user |
 /// | Intel Mac | none | always; no GPU is listed |
 ///
 /// A single reading: nothing is started, cached or watched, and it is cheap
-/// enough to call every few seconds. It shares [`detect`]'s one NVML handle.
+/// enough to call every few seconds, though the first call on Windows takes a
+/// fraction of a second. It shares [`detect`]'s one NVML handle.
 ///
 /// A `pid` that isn't running uses nothing, so it reads as 0 rather than
 /// unknown. Only `pid` itself is counted, not its children.
@@ -697,7 +699,9 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
     let nvml_answered = !gpus.is_empty();
     gpus.extend(drm::process_gpu_memory(pid, nvml_answered));
     gpus.extend(darwin::process_gpu_memory(pid));
-    ProcessGpuMemory { gpus }
+    ProcessGpuMemory {
+        gpus: wddm::process_gpu_memory(pid, gpus),
+    }
 }
 
 /// Ordinary memory (RAM) process `pid` is using right now, in bytes, with its
@@ -735,6 +739,9 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
 ///
 /// Treat the sum as close rather than exact. The two are read moments apart,
 /// and RAM that a program lends to the GPU instead of copying can be in both.
+/// On Windows with an integrated GPU the overlap can be large: graphics memory
+/// the program writes to directly counts as its RAM too, so the sum can be up to
+/// the whole GPU figure too high. Each figure is still right on its own.
 /// A model file that is mapped rather than read in can be in neither, even when
 /// the GPU reads straight from it.
 #[must_use]

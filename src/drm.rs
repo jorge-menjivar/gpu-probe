@@ -68,7 +68,7 @@ fn parse_meminfo_total(content: &str) -> Option<u64> {
 /// (the pre-existing behaviour) rather than a discrete card being inflated by
 /// system memory it shouldn't count.
 #[allow(dead_code)] // used on Linux + in tests; unused on other targets
-const INTEGRATED_VRAM_MAX: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const INTEGRATED_VRAM_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Total and used memory for a card reporting `vram_total`, folding in the GTT
 /// pool when the VRAM looks like an APU carveout.

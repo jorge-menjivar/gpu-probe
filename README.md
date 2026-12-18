@@ -97,17 +97,16 @@ for gpu in &memory.gpus {
 | system | source | answer |
 |:-------|:-------|:-------|
 | NVIDIA, Linux | NVML process lists | bytes |
-| NVIDIA, Windows | NVML process lists | unknown in the usual WDDM driver mode, where NVML gives no figure |
+| Windows, any GPU | the counters behind Task Manager | bytes |
 | AMD and Intel, Linux | `/proc/<pid>/fdinfo` | bytes for your own processes; unknown for another user's, or on a kernel without the DRM memory keys |
-| AMD and Intel, Windows | — | unknown |
 | Apple Silicon | the kernel's graphics accounting | bytes for your own processes; unknown for another user's |
 | Intel Mac | — | unknown |
 
 It is one reading, with no timer or background thread, and is cheap enough to
 call every few seconds. Child processes are not included. Apple Silicon
-is verified on an M2 and the AMD path on an integrated GPU (BC-250). A dedicated AMD card and the Intel
-path follow the kernel's documented format but have not been run on real
-hardware yet.
+is verified on an M2, and the AMD path on an integrated GPU (BC-250). On Windows
+it is verified only with a software GPU that shares system memory. Dedicated AMD
+cards, Intel GPUs, and real GPUs on Windows have not been tested yet.
 
 ### RAM used by one process
 
@@ -136,7 +135,9 @@ let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
 The sum is close rather than exact: the two are read moments apart, RAM a
 program lends to the GPU without copying can be in both, and a model file that
 is mapped rather than read in can be in neither, even when the GPU reads straight
-from it.
+from it. On Windows with an integrated GPU the sum can be much too high, by up to
+the whole GPU figure: graphics memory the program writes to directly counts as
+its RAM too. Each figure is still right on its own.
 
 Try both on running processes: `cargo run --example process -- <pid>...`
 
