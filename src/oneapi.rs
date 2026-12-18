@@ -1,41 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Intel `oneAPI` detection.
+//! Intel `oneAPI` detection, from the toolkit's install layout
+//! (`/opt/intel/oneapi/compiler/latest -> 2024.2`). A Level Zero runtime
+//! without the toolkit is not detected.
 //!
-//! The Intel counterpart of [`crate::rocm_host`], and the same kind of probe: a
-//! userspace install, not a driver. Intel exposes no single release marker the
-//! way `ROCm` writes `.info/version`, so the release is taken from the
-//! component layout the toolkit installs:
-//!
-//! ```text
-//! /opt/intel/oneapi/compiler/latest -> 2024.2
-//! ```
-//!
-//! `ONEAPI_ROOT` — which `setvars.sh` exports — is honoured first, so a
-//! non-default or side-by-side install is picked over `/opt/intel/oneapi`.
-//!
-//! What this does **not** cover: the Level Zero loader and Intel's
-//! compute-runtime, which distros package into `/usr/lib` with no version file.
-//! Reading those means `dlopen` plus `zeInit`/`zeDriverGetProperties`, which is
-//! a linked runtime call rather than a file read, so it stays out of scope
-//! here. A host running GPU compute through a distro-packaged Level Zero with
-//! no toolkit installed therefore reports `None`.
-//!
-//! **Unverified against a real install.** Written without Intel hardware or a
-//! `oneAPI` install to test against; the parsing is unit-tested and the layout
-//! above is the part to confirm first.
+//! Not verified against a real install.
 
 use crate::{OneApiHost, OneApiVersion};
 use std::path::{Path, PathBuf};
 
-/// Conventional install prefix, used when `ONEAPI_ROOT` is unset.
 const DEFAULT_ROOT: &str = "/opt/intel/oneapi";
 
-/// Component directories whose release the toolkit version is read from, in
-/// preference order. `compiler` leads because it is the component a GPU build
-/// actually needs; the rest are fallbacks for partial installs.
+/// In preference order: `compiler` is the one a GPU build needs, and the rest
+/// cover partial installs.
 const COMPONENTS: &[&str] = &["compiler", "mkl", "tbb", "dpl", "ccl"];
 
-/// Parse a version directory name (`2024.2`, `2024.2.1`).
 fn parse_version(name: &str) -> Option<OneApiVersion> {
     let (major, minor, patch) = crate::parse_dotted_version(name)?;
     Some(OneApiVersion {
@@ -45,8 +23,6 @@ fn parse_version(name: &str) -> Option<OneApiVersion> {
     })
 }
 
-/// Release installed for one component: the `latest` symlink's target, falling
-/// back to the newest versioned directory when no such symlink exists.
 fn component_version(component: &Path) -> Option<OneApiVersion> {
     let from_symlink = std::fs::read_link(component.join("latest"))
         .ok()
@@ -54,8 +30,6 @@ fn component_version(component: &Path) -> Option<OneApiVersion> {
     if let Some(version) = from_symlink {
         return Some(version);
     }
-    // No `latest`: take the highest version present rather than directory
-    // order, which is arbitrary.
     let mut versions: Vec<OneApiVersion> = std::fs::read_dir(component)
         .ok()?
         .flatten()
@@ -65,18 +39,14 @@ fn component_version(component: &Path) -> Option<OneApiVersion> {
     versions.pop()
 }
 
-/// Read the toolkit release from one install root, if it holds one.
 fn version_at(root: &Path) -> Option<OneApiVersion> {
     COMPONENTS
         .iter()
         .find_map(|component| component_version(&root.join(component)))
 }
 
-/// Install roots to try, most specific first.
 fn roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    // `setvars.sh` exports this; an explicit value selects a side-by-side
-    // install, so preferring the default prefix would report the wrong release.
     if let Some(path) = std::env::var_os("ONEAPI_ROOT") {
         roots.push(PathBuf::from(path));
     }
@@ -111,7 +81,6 @@ mod tests {
 
     #[test]
     fn rejects_non_version_directories() {
-        // `latest` itself, and the component subdirectories beside it.
         assert_eq!(parse_version("latest"), None);
         assert_eq!(parse_version("bin"), None);
         assert_eq!(parse_version("2024"), None, "a bare year is not a version");
@@ -155,7 +124,6 @@ mod tests {
 
     #[test]
     fn host_lookup_never_panics() {
-        // Environment-dependent: most hosts have no oneAPI at all.
         if let Some(oneapi) = host() {
             assert!(oneapi.version.major > 0);
         }

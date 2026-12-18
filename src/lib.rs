@@ -78,27 +78,16 @@ pub struct GpuInfo {
     pub name: String,
     /// Hardware vendor.
     pub vendor: Vendor,
-    /// Total memory in bytes. For discrete GPUs this is dedicated VRAM; for
-    /// integrated/unified GPUs (Intel iGPUs, AMD APUs, Apple Silicon) it is the
-    /// shared system-memory ceiling available to the GPU, not a dedicated pool.
-    ///
-    /// An AMD APU reports its BIOS VRAM carveout plus the GTT pool the driver
-    /// allocates from — the latter sized by the kernel's `ttm.pages_limit` —
-    /// since the carveout alone is far below what the part can actually hand
-    /// out (512 MiB of 14.5 GiB on one such part).
+    /// Total memory in bytes: dedicated VRAM on a discrete GPU, or the shared
+    /// system memory available to an integrated one. An AMD APU reports its VRAM
+    /// carveout plus its GTT pool.
     pub total_bytes: u64,
     /// Free device memory in bytes, when known.
     pub free_bytes: Option<u64>,
     /// Used device memory in bytes, when known.
     pub used_bytes: Option<u64>,
-    /// The architecture a prebuilt artifact must target to run on this GPU:
-    /// [`ArchTarget::Gfx`] on AMD, from KFD sysfs, and [`ArchTarget::Sm`] on
-    /// NVIDIA, from NVML.
-    ///
-    /// `None` when neither driver reports one — an Apple or Intel GPU, an AMD
-    /// card on a kernel without KFD, or the `nvidia` feature disabled. The
-    /// NVIDIA value also appears on [`CudaHost`], which reports device 0's
-    /// alongside the host driver version; this field is per-GPU.
+    /// The architecture a prebuilt artifact must target to run on this GPU, or
+    /// `None` when it can't be determined.
     pub arch_target: Option<ArchTarget>,
 }
 
@@ -116,22 +105,13 @@ impl std::fmt::Display for GpuInfo {
     }
 }
 
-#[allow(clippy::cast_precision_loss)] // display-only; the imprecision is cosmetic
+#[allow(clippy::cast_precision_loss)]
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-/// CUDA compute capability, e.g. `8.6` for `sm_86`.
-///
-/// Ordered `major` first, so a host can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::ComputeCapability;
-/// assert!(ComputeCapability::new(8, 6) >= ComputeCapability::new(8, 0));
-/// assert!(ComputeCapability::new(9, 0) >= ComputeCapability::new(8, 9));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
+/// CUDA compute capability, e.g. `8.6` for `sm_86`. Ordered, so it can be
+/// checked against a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ComputeCapability {
     /// Major version — the `8` in `8.6`.
@@ -149,26 +129,13 @@ impl ComputeCapability {
 }
 
 impl std::fmt::Display for ComputeCapability {
-    /// Renders as `8.6`, matching `nvidia-smi`'s `compute_cap`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}", self.major, self.minor)
     }
 }
 
-/// AMD GPU architecture target, e.g. `gfx1013` — the identifier a `ROCm`/HIP
-/// code object is built for (`--offload-arch=gfx1013`).
-///
-/// The AMD counterpart of [`ComputeCapability`], and read the same way: to pick
-/// a prebuilt artifact the host can actually run. Ordered `major` first, so a
-/// host can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::GfxTarget;
-/// assert!(GfxTarget::new(10, 3, 0) >= GfxTarget::new(10, 1, 3));
-/// assert!(GfxTarget::new(11, 0, 0) >= GfxTarget::new(10, 3, 0));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
+/// AMD GPU architecture target, e.g. `gfx1013`, as `--offload-arch` takes it.
+/// Ordered, so it can be checked against a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GfxTarget {
     /// Major version — the `10` in `gfx1013`.
@@ -195,18 +162,9 @@ impl std::fmt::Display for GfxTarget {
     }
 }
 
-/// Intel GPU architecture family, e.g. [`IntelArch::XeHpg`] for an Arc A-series
-/// card.
-///
-/// Coarser than its AMD and NVIDIA counterparts by necessity. Neither `i915`
-/// nor `xe` publishes an architecture anywhere readable, so this is derived
-/// from the PCI device id, which identifies the family reliably but not the
-/// exact product. The `ocloc -device` value for an ahead-of-time build (`dg2`,
-/// `acm-g10`, …) is more specific than this; treat it as "which generation is
-/// this" rather than a literal compiler argument.
-///
-/// Deliberately not ordered: "newer" across integrated and discrete lines is
-/// not a total order worth implying.
+/// Intel GPU architecture family. It comes from the PCI device id, so it names
+/// the generation rather than the exact product `ocloc -device` wants.
+/// Deliberately not ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IntelArch {
@@ -223,7 +181,6 @@ pub enum IntelArch {
 }
 
 impl std::fmt::Display for IntelArch {
-    /// Renders as the lowercase family name — `xe-hpg`, `xe2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             IntelArch::XeLp => "xe-lp",
@@ -235,20 +192,8 @@ impl std::fmt::Display for IntelArch {
     }
 }
 
-/// Apple GPU family, e.g. `apple8` for an M2.
-///
-/// The Metal feature tier a shader can be compiled against
-/// (`MTLGPUFamily.apple8`). Ordered, so a minimum can be expressed:
-///
-/// ```
-/// use gpu_probe::AppleFamily;
-/// assert!(AppleFamily::new(9) >= AppleFamily::new(8));
-/// ```
-///
-/// Unlike a `gfx` target or a compute capability, this does not select a build
-/// artifact — a `.metallib` is not per-family — so it reads as a capability
-/// tier. It is derived from the chip name `system_profiler` reports, since
-/// querying it properly means linking Metal.
+/// Apple GPU family, e.g. `apple8` for an M2: the Metal feature tier, derived
+/// from the chip's name. Ordered, so it can be checked against a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AppleFamily {
     /// Family generation — the `8` in `apple8`.
@@ -264,30 +209,13 @@ impl AppleFamily {
 }
 
 impl std::fmt::Display for AppleFamily {
-    /// Renders as `apple8`, matching the `MTLGPUFamily` name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "apple{}", self.generation)
     }
 }
 
-/// The architecture a prebuilt GPU artifact must target.
-///
-/// Each vendor names this differently but uses it the same way — to select a
-/// build the device can actually run — so one field carries whichever form
-/// applies. A GPU has at most one, which the type enforces.
-///
-/// ```
-/// use gpu_probe::{ArchTarget, GfxTarget};
-///
-/// let target = ArchTarget::Gfx(GfxTarget::new(10, 1, 3));
-/// assert_eq!(target.to_string(), "gfx1013");
-/// assert_eq!(target.gfx(), Some(GfxTarget::new(10, 1, 3)));
-/// assert_eq!(target.sm(), None);
-/// ```
-///
-/// Deliberately not `Ord`: comparing an AMD target against an NVIDIA one has no
-/// meaning. Order within a vendor by matching out [`GfxTarget`] or
-/// [`ComputeCapability`], both of which are ordered.
+/// The architecture a prebuilt GPU artifact must target, in the form its vendor
+/// uses. Not `Ord`, since comparing two vendors' targets has no meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ArchTarget {
@@ -343,8 +271,6 @@ impl ArchTarget {
 }
 
 impl std::fmt::Display for ArchTarget {
-    /// Renders in the form each vendor's toolchain expects: `gfx1013` for
-    /// `--offload-arch`, `sm_89` for CUDA.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Gfx(target) => write!(f, "{target}"),
@@ -357,16 +283,8 @@ impl std::fmt::Display for ArchTarget {
     }
 }
 
-/// A CUDA version, e.g. `12.9`.
-///
-/// Ordered `major` first, so a host can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::CudaVersion;
-/// assert!(CudaVersion::new(12, 9) >= CudaVersion::new(12, 0));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
+/// A CUDA version, e.g. `12.9`. Ordered, so it can be checked against a
+/// minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CudaVersion {
     /// Major version — the `12` in `12.9`.
@@ -384,17 +302,12 @@ impl CudaVersion {
 }
 
 impl std::fmt::Display for CudaVersion {
-    /// Renders as `12.9`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}", self.major, self.minor)
     }
 }
 
 /// Host-wide CUDA properties reported by the NVIDIA driver.
-///
-/// These describe the host and its driver rather than any one GPU, which is why
-/// they are separate from the per-GPU [`GpuInfo`]. Consumers typically use them
-/// to select a prebuilt artifact compatible with the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CudaHost {
@@ -404,16 +317,8 @@ pub struct CudaHost {
     pub driver_version: CudaVersion,
 }
 
-/// A `ROCm` release version, e.g. `6.2.4`.
-///
-/// Ordered `major` first, so a host can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::RocmVersion;
-/// assert!(RocmVersion::new(6, 2, 4) >= RocmVersion::new(6, 0, 0));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
+/// A `ROCm` release version, e.g. `6.2.4`. Ordered, so it can be checked
+/// against a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RocmVersion {
     /// Major version — the `6` in `6.2.4`.
@@ -437,17 +342,13 @@ impl RocmVersion {
 }
 
 impl std::fmt::Display for RocmVersion {
-    /// Renders as `6.2.4`, matching the `.info/version` file it comes from.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
-/// The host's `ROCm` installation.
-///
-/// The AMD counterpart of [`CudaHost`], but a narrower one: there is no
-/// driver-side version to report, so this describes the userspace install only.
-/// See [`rocm_host`] for what its absence does and does not imply.
+/// The host's `ROCm` installation. See [`rocm_host`] for what its absence
+/// means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RocmHost {
@@ -455,12 +356,6 @@ pub struct RocmHost {
     pub version: RocmVersion,
 }
 
-/// Parse a dotted version — `6.2.4`, `2024.2` — into major, minor, and patch.
-///
-/// A trailing build suffix (`6.2.4-123`) is dropped: it identifies a package
-/// build, not the release. Patch defaults to `0`, since some releases ship only
-/// `major.minor`. Shared by the `ROCm` and `oneAPI` probes, which read the same
-/// shape of version out of different places.
 fn parse_dotted_version(text: &str) -> Option<(u32, u32, u32)> {
     let version = text.trim().split(['-', '+']).next()?;
     let mut parts = version.split('.');
@@ -473,17 +368,8 @@ fn parse_dotted_version(text: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-/// An Intel `oneAPI` toolkit version, e.g. `2024.2.1`.
-///
-/// Ordered `major` first — which for `oneAPI` is the release year — so a host
-/// can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::OneApiVersion;
-/// assert!(OneApiVersion::new(2025, 0, 0) >= OneApiVersion::new(2024, 2, 0));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
+/// An Intel `oneAPI` toolkit version, e.g. `2024.2.1`. Ordered, so it can be
+/// checked against a minimum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OneApiVersion {
     /// Major version — the release year, the `2024` in `2024.2.1`.
@@ -507,16 +393,12 @@ impl OneApiVersion {
 }
 
 impl std::fmt::Display for OneApiVersion {
-    /// Renders as `2024.2.1`, matching the install directory it comes from.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
-/// The host's Intel `oneAPI` installation.
-///
-/// The Intel counterpart of [`RocmHost`], and equally narrow: a userspace
-/// install, with no driver version behind it. See [`oneapi_host`].
+/// The host's Intel `oneAPI` installation. See [`oneapi_host`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OneApiHost {
@@ -524,21 +406,8 @@ pub struct OneApiHost {
     pub version: OneApiVersion,
 }
 
-/// A Vulkan API version, e.g. `1.3.280`.
-///
-/// Ordered `major` first, so a host can be checked against a minimum:
-///
-/// ```
-/// use gpu_probe::VulkanVersion;
-/// assert!(VulkanVersion::new(1, 3, 280) >= VulkanVersion::new(1, 2, 0));
-/// ```
-///
-/// Constructible so callers can express such a requirement.
-///
-/// Gate on `major`/`minor`. Vulkan's patch number is the spec header revision
-/// and carries no feature guarantee — a 1.4.354 driver and a 1.4.357 loader
-/// are both Vulkan 1.4 — so a patch-sensitive comparison rejects builds that
-/// would have run.
+/// A Vulkan API version, e.g. `1.3.280`. Compare `major` and `minor` only: the
+/// patch is the spec header revision, not a feature level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VulkanVersion {
     /// Major version — the `1` in `1.3.280`.
@@ -563,43 +432,18 @@ impl VulkanVersion {
 }
 
 impl std::fmt::Display for VulkanVersion {
-    /// Renders as `1.3.280`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
-/// The host's Vulkan runtime.
-///
-/// Reported from the loader and the installed ICD manifests, so — unlike
-/// [`RocmHost`] and [`OneApiHost`] — this describes a runtime that is actually
-/// present rather than a toolkit that may be. There is no architecture field:
-/// SPIR-V is portable and driver-compiled, so a Vulkan build has no per-GPU
-/// target to match.
-///
-/// Host-level, not per-device: see [`api_version`](Self::api_version) for what
-/// the number does and does not promise.
+/// The host's Vulkan runtime. It has no architecture field, because the driver
+/// compiles SPIR-V for its own GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VulkanHost {
-    /// Highest API version any installed driver advertises in its ICD
-    /// manifest.
-    ///
-    /// A driver's own static declaration on disk, which makes it two things it
-    /// is easy to mistake it for:
-    ///
-    /// - **Not per-device.** With two drivers installed — an AMD iGPU beside
-    ///   an NVIDIA dGPU, say — this is the higher of the two and may describe
-    ///   neither card. A specific device's version comes from
-    ///   `vkGetPhysicalDeviceProperties`, which means linking the loader and
-    ///   creating an instance; this crate deliberately does neither.
-    /// - **Not the loader's instance version.** That is what `vulkaninfo` and
-    ///   `vkEnumerateInstanceVersion` report, and it is usually the newer of
-    ///   the two, so the numbers routinely disagree. The driver's is the one
-    ///   that binds in practice: loaders track the current headers while
-    ///   drivers implement features on their own schedule.
-    ///
-    /// Compare on `major`/`minor` only — see [`VulkanVersion`].
+    /// Highest API version any installed driver advertises. It describes no
+    /// particular GPU, and is not the loader's version that `vulkaninfo` prints.
     pub api_version: VulkanVersion,
 }
 
@@ -671,26 +515,13 @@ pub struct GpuMemoryUse {
 /// | Apple Silicon | the kernel's graphics accounting | the process belongs to another user |
 /// | Intel Mac | none | always; no GPU is listed |
 ///
-/// A single reading: nothing is started, cached or watched, and it is cheap
-/// enough to call every few seconds, though the first call on Windows takes a
-/// fraction of a second. It shares [`detect`]'s one NVML handle.
-///
-/// A `pid` that isn't running uses nothing, so it reads as 0 rather than
-/// unknown. Only `pid` itself is counted, not its children.
-///
-/// This is GPU memory alone. A process also uses ordinary RAM, and one running
-/// its model on the CPU uses nothing else; see [`process_ram`] for that half
-/// and for how to combine the two.
+/// Cheap enough to call every few seconds. A `pid` that isn't running reads as
+/// 0. Child processes are not counted, and neither is RAM: see [`process_ram`].
 ///
 /// ```no_run
-/// let memory = gpu_probe::process_gpu_memory(std::process::id());
-/// match memory.total_bytes() {
-///     Some(0) => println!("not using the GPU"),
+/// match gpu_probe::process_gpu_memory(std::process::id()).total_bytes() {
 ///     Some(bytes) => println!("using {bytes} bytes"),
 ///     None => println!("this system can't say"),
-/// }
-/// for gpu in &memory.gpus {
-///     println!("{}: {:?}", gpu.name, gpu.used_bytes);
 /// }
 /// ```
 #[must_use]
@@ -704,31 +535,16 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
     }
 }
 
-/// Ordinary memory (RAM) process `pid` is using right now, in bytes, with its
-/// GPU memory left out.
-///
-/// `None` means this system can't say, and is never reported as 0. Needs no
-/// GPU. Program code and mapped files are not counted, since the system can drop
-/// them and read them back.
+/// RAM process `pid` is using right now, in bytes, without its GPU memory.
+/// `None` means this system can't say.
 ///
 /// | system | what is counted |
 /// |:-------|:----------------|
 /// | Linux | private memory, in RAM or swapped out |
 /// | macOS | the footprint Activity Monitor shows, less its graphics part; another user's process is unknown |
-/// | Windows | the private working set Task Manager shows, which leaves out memory that has been paged out; unknown before Windows 10 22H2 |
+/// | Windows | the private working set Task Manager shows; unknown before Windows 10 22H2 |
 ///
-/// # RAM, GPU memory, or both
-///
-/// This and [`process_gpu_memory`] are separate calls, so ask only for what you
-/// need. Each is half of the picture, though, and either one alone can mislead:
-///
-/// - A model running on the CPU uses no GPU memory, however large it is.
-/// - A model running on the GPU can hold gigabytes there and little here. That
-///   includes integrated GPUs, whose memory physically *is* system RAM but is
-///   not charged to the process as such.
-///
-/// For everything a process uses, read both and add them. If either is `None`,
-/// the total is unknown too, not the half that answered:
+/// For everything a process uses, add [`process_gpu_memory`]:
 ///
 /// ```no_run
 /// let pid = std::process::id();
@@ -737,37 +553,24 @@ pub fn process_gpu_memory(pid: u32) -> ProcessGpuMemory {
 /// let everything = gpu.zip(ram).map(|(gpu, ram)| gpu + ram);
 /// ```
 ///
-/// Treat the sum as close rather than exact. The two are read moments apart,
-/// and RAM that a program lends to the GPU instead of copying can be in both.
-/// On Windows with an integrated GPU the overlap can be large: graphics memory
-/// the program writes to directly counts as its RAM too, so the sum can be up to
-/// the whole GPU figure too high. Each figure is still right on its own.
-/// A model file that is mapped rather than read in can be in neither, even when
-/// the GPU reads straight from it.
+/// The sum is close, not exact: memory shared with the GPU can be in both
+/// figures, and a mapped model file can be in neither. On Windows with an
+/// integrated GPU, the sum can be too high by up to the whole GPU figure.
 #[must_use]
 pub fn process_ram(pid: u32) -> Option<u64> {
     ram::process_ram(pid)
 }
 
-/// Host-wide CUDA properties, or `None` when NVML is unavailable — no NVIDIA
-/// driver, the `nvidia` feature disabled, no device, or a driver reporting
-/// values that aren't usable.
-///
-/// Shares the one process-wide NVML handle with [`detect`], so calling this on
-/// a timer does not accumulate resources.
+/// Host-wide CUDA properties, or `None` when NVML is unavailable or reports
+/// unusable values. Safe to call on a timer.
 ///
 /// ```no_run
 /// use gpu_probe::ComputeCapability;
 ///
-/// if let Some(cuda) = gpu_probe::cuda_host() {
-///     println!("sm_{}{} on CUDA {}",
-///         cuda.compute_capability.major,
-///         cuda.compute_capability.minor,
-///         cuda.driver_version);
-///
-///     if cuda.compute_capability >= ComputeCapability::new(8, 0) {
-///         // pick an Ampere-or-newer build
-///     }
+/// if let Some(cuda) = gpu_probe::cuda_host()
+///     && cuda.compute_capability >= ComputeCapability::new(8, 0)
+/// {
+///     // pick an Ampere-or-newer build
 /// }
 /// ```
 #[must_use]
@@ -775,21 +578,12 @@ pub fn cuda_host() -> Option<CudaHost> {
     nvidia::cuda_host()
 }
 
-/// The host's `ROCm` installation, or `None` when `ROCm` is not installed.
+/// The host's `ROCm` installation, read from `$ROCM_PATH/.info/version` or
+/// `/opt/rocm`.
 ///
-/// Read from `$ROCM_PATH/.info/version`, falling back to `/opt/rocm` — the
-/// plain text file the `rocm-core` package writes. Nothing is linked or
-/// executed, so this costs one file read.
-///
-/// `Some` is the signal that `ROCm` is installed and the host can run its
-/// builds. `None` is weaker: the install was not found at the prefixes above,
-/// which a distro shipping `ROCm` into `/usr` — or a container carrying only
-/// the runtime libraries — will trigger despite working. Treat `Some` as proof
-/// and `None` as "probably not, worth confirming".
-///
-/// `None` does not mean the GPU is unusable for compute: the kernel side is a
-/// separate component, and what a build has to target is
-/// [`GpuInfo::arch_target`], reported with no `ROCm` installed at all.
+/// `None` means "probably not installed": a distro that puts `ROCm` in `/usr`
+/// is missed. It does not mean the GPU can't compute; see
+/// [`GpuInfo::arch_target`].
 ///
 /// ```no_run
 /// use gpu_probe::RocmVersion;
@@ -805,17 +599,11 @@ pub fn rocm_host() -> Option<RocmHost> {
     rocm::host()
 }
 
-/// The host's Intel `oneAPI` installation, or `None` when it is not installed.
+/// The host's Intel `oneAPI` toolkit, read from `$ONEAPI_ROOT` or
+/// `/opt/intel/oneapi`.
 ///
-/// Read from the component layout under `$ONEAPI_ROOT`, falling back to
-/// `/opt/intel/oneapi`. Nothing is linked or executed.
-///
-/// Narrower than it looks: this reports the **toolkit**, not the GPU runtime.
-/// A host running compute through a distro-packaged Level Zero driver with no
-/// toolkit installed reports `None`, because reading that runtime's version
-/// requires linking it rather than reading a file. So `Some` proves the
-/// toolkit is present, while `None` is the weakest negative of the three
-/// probes — it does not rule out a usable Level Zero runtime.
+/// `None` does not rule out a working Level Zero runtime, which can be
+/// installed without the toolkit.
 ///
 /// ```no_run
 /// use gpu_probe::OneApiVersion;
@@ -831,15 +619,9 @@ pub fn oneapi_host() -> Option<OneApiHost> {
     oneapi::host()
 }
 
-/// The host's Vulkan runtime, or `None` when no loader is installed.
-///
-/// Read from `libvulkan.so.1` plus the ICD manifests under
-/// `/usr/share/vulkan/icd.d`. Nothing is linked or executed, so this costs a
-/// handful of file reads.
-///
-/// The version is the highest any installed *driver* advertises — neither the
-/// loader's instance version nor any one GPU's, both of which would require
-/// calling into the loader. See [`VulkanHost::api_version`].
+/// The host's Vulkan runtime, or `None` unless both the loader and a driver
+/// manifest are installed. See [`VulkanHost::api_version`] for what the version
+/// means.
 ///
 /// ```no_run
 /// use gpu_probe::VulkanVersion;
@@ -877,8 +659,6 @@ mod tests {
 
     #[test]
     fn oneapi_host_is_stable_across_calls() {
-        // Environment-dependent: most hosts have no oneAPI, which is a valid,
-        // passing environment. A filesystem read must not vary between calls.
         assert_eq!(oneapi_host(), oneapi_host());
     }
 
@@ -890,8 +670,6 @@ mod tests {
 
     #[test]
     fn rocm_host_is_stable_across_calls() {
-        // Environment-dependent: most hosts have no ROCm, which is a valid,
-        // passing environment. A filesystem read must not vary between calls.
         assert_eq!(rocm_host(), rocm_host());
     }
 
@@ -899,23 +677,16 @@ mod tests {
     fn vulkan_version_renders_with_patch() {
         assert_eq!(VulkanVersion::new(1, 3, 280).to_string(), "1.3.280");
         assert_eq!(VulkanVersion::new(1, 0, 0).to_string(), "1.0.0");
-        // A three-digit patch is the norm for Vulkan headers, and must not be
-        // packed or truncated the way `1.3` alone would be.
         assert_eq!(VulkanVersion::new(1, 10, 5).to_string(), "1.10.5");
     }
 
     #[test]
     fn vulkan_host_is_stable_across_calls() {
-        // Environment-dependent: a host with no loader is a valid, passing
-        // environment. A filesystem read must not vary between calls.
         assert_eq!(vulkan_host(), vulkan_host());
     }
 
     #[test]
     fn vulkan_host_carries_only_an_api_version() {
-        // No `arch_target` counterpart, deliberately: SPIR-V is portable and
-        // driver-compiled, so there is no per-GPU target to match. This pins
-        // that shape, and the `Copy`/`Eq` derives callers rely on.
         let host = VulkanHost {
             api_version: VulkanVersion::new(1, 3, 280),
         };
@@ -947,8 +718,6 @@ mod tests {
 
     #[test]
     fn detect_never_panics() {
-        // Environment-dependent (may be empty on headless CI); exercise the
-        // full path plus the Display impl without asserting a GPU exists.
         for gpu in detect() {
             assert_ne!(gpu.name, "");
             let _ = gpu.to_string();
@@ -1061,8 +830,6 @@ mod tests {
 
     #[test]
     fn arch_target_renders_per_vendor_toolchain() {
-        // `sm_89`, not the bare `8.9` `ComputeCapability` renders on its own,
-        // which would read as a version number in this position.
         assert_eq!(
             ArchTarget::Sm(ComputeCapability::new(8, 9)).to_string(),
             "sm_89"
@@ -1078,7 +845,6 @@ mod tests {
         assert_eq!(GfxTarget::new(10, 1, 3).to_string(), "gfx1013");
         assert_eq!(GfxTarget::new(10, 3, 0).to_string(), "gfx1030");
         assert_eq!(GfxTarget::new(11, 0, 0).to_string(), "gfx1100");
-        // Stepping 10 is the `a` in `gfx90a`, not a literal "10".
         assert_eq!(GfxTarget::new(9, 0, 10).to_string(), "gfx90a");
         assert_eq!(GfxTarget::new(9, 4, 2).to_string(), "gfx942");
     }
@@ -1103,13 +869,11 @@ mod tests {
     fn gib_converts_using_binary_units() {
         assert!((gib(0) - 0.0).abs() < f64::EPSILON);
         assert!((gib(1024 * 1024 * 1024) - 1.0).abs() < f64::EPSILON);
-        // 1.5 GiB exercises the fractional path the Display rounds to one place.
         assert!((gib(3 * 1024 * 1024 * 1024 / 2) - 1.5).abs() < f64::EPSILON);
     }
 
     #[test]
     fn display_rounds_to_one_decimal_place() {
-        // 25 GiB + 256 MiB -> 25.25 GiB, which "{:.1}" renders as "25.2".
         let gpu = GpuInfo {
             name: "Rounding".to_string(),
             vendor: Vendor::Nvidia,
@@ -1123,7 +887,6 @@ mod tests {
 
     #[test]
     fn detect_results_have_consistent_memory_fields() {
-        // Environment-dependent; asserts invariants only for whatever is present.
         for gpu in detect() {
             assert_ne!(gpu.name, "");
             if let Some(free) = gpu.free_bytes {
@@ -1142,8 +905,6 @@ mod tests {
     fn versions_display_as_major_dot_minor() {
         assert_eq!(ComputeCapability::new(8, 6).to_string(), "8.6");
         assert_eq!(CudaVersion::new(12, 9).to_string(), "12.9");
-        // A two-digit minor stays unambiguous — the reason these aren't packed
-        // into a single integer.
         assert_eq!(ComputeCapability::new(8, 10).to_string(), "8.10");
     }
 
@@ -1154,14 +915,11 @@ mod tests {
         assert_eq!(ComputeCapability::new(8, 6), ComputeCapability::new(8, 6));
         assert!(CudaVersion::new(12, 9) > CudaVersion::new(12, 0));
         assert!(CudaVersion::new(13, 0) > CudaVersion::new(12, 9));
-        // Packing as `major * 10 + minor` would collide here: 8.10 and 9.0
-        // both pack to 90, which is why the parts are kept separate.
         assert!(ComputeCapability::new(9, 0) > ComputeCapability::new(8, 10));
     }
 
     #[test]
     fn cuda_host_is_environment_dependent_but_coherent() {
-        // No NVIDIA driver is a valid, passing environment.
         if let Some(cuda) = cuda_host() {
             assert!(
                 cuda.compute_capability.major > 0,

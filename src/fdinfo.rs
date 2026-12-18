@@ -1,42 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One process's memory on AMD and Intel GPUs, from the DRM keys the kernel
-//! prints in `/proc/<pid>/fdinfo/<fd>` for every open `/dev/dri` node. The
-//! format is specified in the kernel's `Documentation/gpu/drm-usage-stats.rst`.
-//!
-//! Only `drm-resident-<region>` is read, plus amdgpu's older name for the same
-//! figure, `drm-memory-<region>`. `drm-total-<region>` is deliberately not a
-//! fallback: it counts buffers that have no memory behind them yet, so it
-//! overstates what the process holds right now.
-//!
-//! Every function here answers `None` for "can't say" and `Some(0)` for "uses
-//! nothing", and a missing key is always the former.
+//! One process's memory on AMD and Intel GPUs, from the DRM keys in
+//! `/proc/<pid>/fdinfo`. See the kernel's
+//! `Documentation/gpu/drm-usage-stats.rst`. `drm-total-*` is never used: it
+//! counts buffers with no memory behind them yet.
 
-/// Which regions of a card's fdinfo count as its GPU memory. Chosen to match
-/// what [`GpuInfo::used_bytes`](crate::GpuInfo::used_bytes) counts.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pools {
-    /// Dedicated AMD card: VRAM alone.
     AmdVram,
-    /// AMD APU: the VRAM carveout plus the GTT pool it really allocates from.
     AmdVramAndGtt,
-    /// Intel: device memory when the card has any, otherwise the system memory
-    /// its buffers live in.
     Intel,
 }
 
-/// A `/dev/dri` node a process holds open.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenNode {
-    /// Node name, e.g. `renderD128` or `card1`.
     pub node: String,
-    /// Contents of the matching `fdinfo` file.
     pub fdinfo: String,
 }
 
-/// Look up one `key:<whitespace>value` line.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 fn value<'a>(fdinfo: &'a str, key: &str) -> Option<&'a str> {
     fdinfo.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -44,9 +27,7 @@ fn value<'a>(fdinfo: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Parse a size: a count of bytes, or of `KiB`/`MiB` when so suffixed. The
-/// kernel picks the unit per line, and prints a bare `0` for zero.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 fn parse_size(text: &str) -> Option<u64> {
     let mut parts = text.split_whitespace();
     let count: u64 = parts.next()?.parse().ok()?;
@@ -61,21 +42,17 @@ fn parse_size(text: &str) -> Option<u64> {
 
 /// Resident bytes in one amdgpu region. Kernels before 6.13 print only the
 /// `drm-memory-` spelling; newer ones print both, with the same value.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 fn amd_region(fdinfo: &str, region: &str) -> Option<u64> {
     value(fdinfo, &format!("drm-resident-{region}"))
         .or_else(|| value(fdinfo, &format!("drm-memory-{region}")))
         .and_then(parse_size)
 }
 
-/// Resident bytes an Intel client holds on its GPU.
-///
-/// The two drivers name regions differently — `i915` has `system0`, `local0`
-/// and `stolen-*`, `xe` has `system`, `gtt`, `vram0` and `stolen` — but both
-/// print a device-memory region only on a card that has one. When one is there,
-/// system memory is spill rather than GPU memory and is left out; when none is,
-/// system memory is all the GPU has.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+/// `i915` and `xe` name regions differently, but both print a device-memory
+/// region only on a card that has one. System memory counts only when there is
+/// none.
+#[allow(dead_code)]
 fn intel_resident(fdinfo: &str) -> Option<u64> {
     let mut regions = Vec::new();
     for line in fdinfo.lines() {
@@ -104,8 +81,7 @@ fn intel_resident(fdinfo: &str) -> Option<u64> {
     )
 }
 
-/// Memory one DRM client (one open of the device) holds on its card.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+#[allow(dead_code)]
 fn client_resident(fdinfo: &str, pools: Pools) -> Option<u64> {
     match pools {
         Pools::AmdVram => amd_region(fdinfo, "vram"),
@@ -116,15 +92,10 @@ fn client_resident(fdinfo: &str, pools: Pools) -> Option<u64> {
     }
 }
 
-/// Memory a process holds on one card, given the fdinfo of every descriptor it
-/// has open on that card.
-///
-/// A duplicated descriptor repeats its client's figures, so each
-/// `drm-client-id` counts once. No descriptors at all is a real `Some(0)`: a
-/// process can't allocate on a card it never opened. A descriptor without the
-/// keys (an older kernel) makes the whole answer `None`, since a partial sum
-/// would pass for a complete one.
-#[allow(dead_code)] // used on Linux + in tests; unused on other targets
+/// Each `drm-client-id` counts once, because a duplicated descriptor repeats
+/// its client's figures. One descriptor without the keys makes the whole answer
+/// `None`, since a partial sum would pass for a complete one.
+#[allow(dead_code)]
 pub(crate) fn resident(fdinfos: &[&str], pools: Pools) -> Option<u64> {
     let mut seen = Vec::new();
     let mut total: u64 = 0;
@@ -139,12 +110,8 @@ pub(crate) fn resident(fdinfos: &[&str], pools: Pools) -> Option<u64> {
     Some(total)
 }
 
-/// Every `/dev/dri` node open in the process whose `/proc/<pid>` directory is
-/// `process`.
-///
-/// `None` when the process can't be inspected — normally because it belongs to
-/// another user. A process that doesn't exist has nothing open, so it yields an
-/// empty list rather than `None`.
+/// `None` when the process can't be inspected, normally because it belongs to
+/// another user.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_nodes(process: &std::path::Path) -> Option<Vec<OpenNode>> {
     use std::io::ErrorKind::NotFound;
@@ -186,7 +153,6 @@ mod tests {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
 
-    /// amdgpu on a current kernel: both spellings, with the same value.
     const AMD: &str = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\n\
         drm-client-id:\t41\ndrm-pdev:\t0000:03:00.0\npasid:\t32771\n\
         drm-total-vram:\t900 MiB\ndrm-shared-vram:\t0\n\
@@ -195,11 +161,9 @@ mod tests {
         drm-resident-cpu:\t5 MiB\ndrm-memory-vram:\t716800 KiB\n\
         drm-memory-gtt: \t49152 KiB\ndrm-memory-cpu: \t5120 KiB\n";
 
-    /// amdgpu before 6.13: only the `drm-memory-` spelling.
     const AMD_OLDER: &str = "drm-driver:\tamdgpu\ndrm-client-id:\t7\n\
         drm-memory-vram:\t2048 KiB\ndrm-memory-gtt: \t1024 KiB\n";
 
-    /// Identified as a DRM client, but with no memory keys.
     const NO_MEMORY_KEYS: &str = "drm-driver:\ti915\ndrm-client-id:\t9\n\
         drm-pdev:\t0000:00:02.0\ndrm-engine-render:\t25662044495 ns\n";
 
@@ -255,7 +219,6 @@ mod tests {
 
     #[test]
     fn a_client_without_an_id_is_unknown() {
-        // Without one, duplicates can't be told apart.
         assert_eq!(
             resident(&["drm-resident-vram:\t1 MiB\n"], Pools::AmdVram),
             None
@@ -311,7 +274,6 @@ mod tests {
             ("0", "/dev/null"),
             ("4", "/dev/dri/renderD128"),
             ("5", "socket:[1234]"),
-            // Closed between listing `fd` and reading `fdinfo`.
             ("6", "/dev/dri/renderD129"),
         ] {
             symlink(target, process.join("fd").join(fd)).unwrap();
